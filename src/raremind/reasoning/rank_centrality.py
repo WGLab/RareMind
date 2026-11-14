@@ -112,7 +112,24 @@ def aggregate_rank(
             max(int(r.get("rank_b", 0) or 0) for r in pairwise_results),
         )
         top_n = max(top_n, observed_max_rank)
-    candidates = ranked_df.head(top_n)["disease_id"].tolist()
+    if pairwise_results:
+        observed_ids = {
+            str(value)
+            for result in pairwise_results
+            for value in (result.get("disease_a_id"), result.get("disease_b_id"))
+            if value
+        }
+        candidates = [
+            str(did) for did in ranked_df["disease_id"].tolist()
+            if str(did) in observed_ids
+        ]
+    elif track_name == "group" and "best_member_rank" in ranked_df.columns:
+        source_ranks = pd.to_numeric(ranked_df["best_member_rank"], errors="coerce")
+        candidates = ranked_df[source_ranks.notna() & source_ranks.le(top_n)][
+            "disease_id"
+        ].astype(str).drop_duplicates().tolist()
+    else:
+        candidates = ranked_df.head(top_n)["disease_id"].astype(str).drop_duplicates().tolist()
     if not candidates or not pairwise_results:
         df = ranked_df.copy()
         df[f"reranked_rank_{track_name}"] = df.get("adjusted_rank", df.index + 1)

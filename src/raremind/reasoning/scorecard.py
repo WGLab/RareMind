@@ -9,6 +9,7 @@ from typing import Any, Dict, List
 import pandas as pd
 
 from .scorecard_synthesis import run_synthesis
+from raremind.kg.grouping import explode_group_memberships
 
 logger = logging.getLogger(__name__)
 
@@ -50,21 +51,25 @@ def _group_key(value: Any) -> str:
 
 
 def collapse_reconciled_groups(subtype_df: pd.DataFrame) -> pd.DataFrame:
-    """Collapse the complete Stage 8 subtype ranking by group name and reindex.
+    """Collapse the complete Stage 8 final-fusion ranking by group and reindex.
 
-    The highest reconciled subtype fixes each group's position. This allows a
+    The highest final-ranked subtype fixes each group's position. This allows a
     group represented by several nearby subtypes to appear once without letting
-    a low-ranked singleton from the separate Stage 7 group track jump into 9A.
+    a low-ranked singleton from the separate Stage 7 group track jump into Stage
+    9. Group identifiers are authoritative; labels are only a fallback for old
+    rows that do not contain a group identifier.
     """
     if subtype_df is None or subtype_df.empty:
         return pd.DataFrame()
     rank_col = next(
-        (name for name in ("reconciled_rank", "final_rank", "reranked_rank_subtype", "rank") if name in subtype_df),
+        (name for name in ("final_rank", "reconciled_rank", "reranked_rank_subtype", "rank") if name in subtype_df),
         None,
     )
     if rank_col is None:
-        raise ValueError("Stage 9A requires a ranked Stage 8 subtype table")
-    source = subtype_df.sort_values(rank_col, kind="stable").copy()
+        raise ValueError("Stage 9 requires a ranked Stage 8 final-fusion table")
+    source = explode_group_memberships(
+        subtype_df.sort_values(rank_col, kind="stable").copy()
+    )
     source["_group_label"] = source.apply(
         lambda row: _safe_text(row.get("group_name"))
         or _safe_text(row.get("disease_name"))
@@ -72,8 +77,13 @@ def collapse_reconciled_groups(subtype_df: pd.DataFrame) -> pd.DataFrame:
         or _safe_text(row.get("disease_id")),
         axis=1,
     )
-    source["_group_key"] = source["_group_label"].map(_group_key)
-    source.loc[source["_group_key"].eq(""), "_group_key"] = source["disease_id"].map(_group_key)
+    source["_group_key"] = source.apply(
+        lambda row: _group_key(row.get("group_id"))
+        or _group_key(row.get("group_name"))
+        or _group_key(row.get("disease_id"))
+        or _group_key(row.get("disease_name")),
+        axis=1,
+    )
     score_col = next(
         (name for name in ("reconciled_score", "final_score", "final_score_subtype", "adjusted_score", "total_score") if name in source),
         None,
@@ -90,14 +100,15 @@ def collapse_reconciled_groups(subtype_df: pd.DataFrame) -> pd.DataFrame:
             "group_id": group_id,
             "group_name": group_name,
             "group_rank": group_rank,
+            "ranking_unit": "disease_group",
             "rank": group_rank,
             "adjusted_rank": group_rank,
             "reconciled_rank_group": group_rank,
             "final_score_group": _safe_float(leader.get(score_col, 0.0)) if score_col else 0.0,
-            "n_members": len(members),
+            "n_members": members["disease_id"].nunique(),
             "best_subtype_id": _safe_text(leader.get("disease_id")),
             "best_subtype_name": _safe_text(leader.get("disease_name")),
-            "best_subtype_reconciled_rank": best_subtype_rank,
+            "best_subtype_final_rank": best_subtype_rank,
             "source_rank_column": rank_col,
         })
     return pd.DataFrame(rows)
@@ -221,6 +232,7 @@ def build_scorecard(
     llm: Any = None,
     pairwise_subtype: List[Dict[str, Any]] | None = None,
     synthesis_config: Any = None,
+    structured_next_steps: List[Dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     """Preserve the fixed ranking and legacy JSON, then synthesize Stage 9.
 
@@ -242,6 +254,7 @@ def build_scorecard(
         pairwise_subtype=pairwise_subtype,
         config=synthesis_config,
         report_level="subtype",
+        structured_next_steps=structured_next_steps,
     )
     scorecard.update(synthesis)
     for card, assessment in zip(scorecard["top_candidates"], synthesis["clinical_assessments"]):
@@ -264,14 +277,15 @@ def build_group_scorecard(
     pairwise_group: List[Dict[str, Any]] | None = None,
     pairwise_subtype: List[Dict[str, Any]] | None = None,
     synthesis_config: Any = None,
+    structured_next_steps: List[Dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
-    """Build Stage 9A from Stage 8 subtypes collapsed by group name."""
+    """Build canonical Stage 9 from final-fusion subtypes collapsed by group."""
     rank_col = next(
         (name for name in ("group_rank", "reconciled_rank_group", "rank") if name in group_df),
         None,
     )
     if rank_col is None:
-        raise ValueError("Stage 9A group ranking has no rank column")
+        raise ValueError("Stage 9 group ranking has no rank column")
     score_col = next(
         (name for name in ("final_score_group", "reconciled_score", "final_score", "total_score") if name in group_df),
         None,
@@ -281,9 +295,7 @@ def build_group_scorecard(
     groups["_stage9_group_key"] = groups[identity_col].map(_safe_text)
     groups = groups.drop_duplicates("_stage9_group_key", keep="first").head(top_k)
     cards: List[Dict[str, Any]] = []
-    audit_by_id = {str(item.get("disease_id")): item for item in audit_results}
-    subtype_pairwise = pairwise_subtype or []
-    subtype_rows = subtype_final_df.copy()
+    subtype_rows = explode_group_memberships(subtype_final_df)
     subtype_rows["_stage9_group_key"] = subtype_rows.apply(
         lambda member: _group_key(member.get("group_name"))
         or _group_key(member.get("group_id"))
@@ -296,36 +308,33 @@ def build_group_scorecard(
     for position, (_, row) in enumerate(groups.iterrows(), start=1):
         gid = _safe_text(row.get("disease_id")) or _safe_text(row.get("group_id"))
         group_name = _safe_text(row.get("group_name")) or _safe_text(row.get("disease_name")) or gid
-        members = subtype_rows[
-            subtype_rows["_stage9_group_key"].eq(_group_key(group_name))
-            | subtype_rows["_stage9_group_id"].eq(gid)
-        ].copy()
+        # Group ID is authoritative. Name matching is only a fallback for
+        # historical tables without group IDs; combining both predicates let
+        # pairwise competitors with reused labels leak into subtype context.
+        members = subtype_rows[subtype_rows["_stage9_group_id"].eq(gid)].copy()
+        if members.empty:
+            members = subtype_rows[
+                subtype_rows["_stage9_group_key"].eq(_group_key(group_name))
+            ].copy()
         member_rank = next(
-            (name for name in ("reconciled_rank", "final_rank", "reranked_rank_subtype", "rank") if name in members),
+            (name for name in ("final_rank", "reconciled_rank", "reranked_rank_subtype", "rank") if name in members),
             None,
         )
         if member_rank:
             members = members.sort_values(member_rank, kind="stable")
+        if not members.empty:
+            # Disease identity is defined by the ontology identifier, not its
+            # display label. Distinct MONDO records can legitimately share the
+            # same disease name and must remain separate representatives.
+            members = members.drop_duplicates("disease_id", keep="first")
         representatives = []
         for member in members.head(5).to_dict("records"):
             subtype_id = _safe_text(member.get("disease_id"))
-            subtype_comparisons = [
-                comparison for comparison in subtype_pairwise
-                if subtype_id in {
-                    str(comparison.get("disease_a_id", "")),
-                    str(comparison.get("disease_b_id", "")),
-                }
-            ]
             representatives.append({
                 "disease_id": subtype_id,
                 "disease_name": _safe_text(member.get("disease_name")),
                 "subtype_rank": _safe_int(member.get(member_rank), 0) if member_rank and pd.notna(member.get(member_rank)) else None,
-                "composite_rank": _safe_int(member.get("rank"), 0),
-                "audit_adjusted_rank": _safe_int(member.get("adjusted_rank"), 0),
-                "pairwise_rank": _safe_int(member.get("reranked_rank_subtype"), 0),
                 "score": _safe_float(member.get("reconciled_score", member.get("final_score", member.get("total_score", 0.0)))),
-                "audit_analysis": audit_by_id.get(subtype_id, {}),
-                "pairwise_analysis": subtype_comparisons,
             })
         final_score = _safe_float(row.get(score_col, 0.0)) if score_col else 0.0
         composite_rank = _safe_int(row.get("rank"), position)
@@ -360,7 +369,7 @@ def build_group_scorecard(
             "top_group": reconciled.get("top_group"),
             "top_subtype": reconciled.get("top_subtype"),
             "disagreement": reconciled.get("disagreement", False),
-            "method": "stage8_reconciled_group_name_collapse",
+            "method": "stage8_final_fusion_group_collapse",
         },
         "frontier": {
             "triggered": frontier_output.get("triggered", False) if frontier_output else False,
@@ -378,6 +387,7 @@ def build_group_scorecard(
         pairwise_subtype=pairwise_group,
         config=synthesis_config,
         report_level="group",
+        structured_next_steps=structured_next_steps,
     )
     scorecard.update(synthesis)
     for card, assessment in zip(cards, synthesis["clinical_assessments"]):
@@ -488,11 +498,6 @@ def build_rank_trajectory(
 ) -> pd.DataFrame:
     """Build the per-candidate rank trajectory table for investigation."""
     df = ranked_df.copy()
-    if "group_id" not in df.columns:
-        df["group_id"] = df.get("mondo_group_id", "")
-    if "group_name" not in df.columns:
-        df["group_name"] = ""
-
     audit_by_id = {a["disease_id"]: a for a in audit_results}
 
     # Frontier flags

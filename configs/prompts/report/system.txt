@@ -53,3 +53,9 @@ CRITICAL RULES:
     or nonspecific positive evidence may justify caution; unmentioned features alone
     do not. Do not conceal genuine negative evidence or overstate confidence.
 Return clinical prose with the requested headings, not JSON or code fences.
+
+FORMATTING:
+- Use bold sparingly. Bold disease names and only genuinely decision-critical
+  genes, tests, results, or findings.
+- Do not bold routine phenotype lists, every finding, entire sentences, or all
+  section content. Section headings are already formatted by the renderer.

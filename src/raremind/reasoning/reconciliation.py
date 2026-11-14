@@ -22,6 +22,7 @@ from raremind.core.json_utils import safe_json_load
 from raremind.core.utils import read_prompt
 from raremind.core.compat import to_dict
 from raremind.kg.kg_precompute import KGIndex
+from raremind.kg.grouping import group_ids_for_row, memberships_for_disease
 from .audit import compact_patient_evidence
 
 logger = logging.getLogger(__name__)
@@ -49,8 +50,7 @@ def _alpha_for(
         return cfg.reconciliation.alpha_gene_strong  # 0.0
 
     # Broad group-level signal: if disease's group has many hallmarks matching the patient
-    group_id = kg_index.disease_group.get(disease_id)
-    if group_id and group_id in kg_index.disease_hallmarks:
+    for group_id, _ in memberships_for_disease(kg_index, disease_id):
         group_hallmarks = set(kg_index.disease_hallmarks.get(group_id, []))
         all_phens = [to_dict(h) for h in patient_state.normalized_hpo]
         patient_hpos = {h.get("hpo_id") for h in all_phens if h.get("present", True)}
@@ -105,15 +105,16 @@ def reconcile(
     alphas = []
     for i, row in enumerate(subtype_df.itertuples(index=False)):
         sid = row.disease_id
-        grp_id = (
-            getattr(row, "group_id", "")
-            or getattr(row, "mondo_group_id", "")
-            or kg_index.disease_group.get(sid, "")
-            or sid
-        )
+        grp_ids = group_ids_for_row(row, kg_index) or [sid]
         alpha = _alpha_for(sid, patient_state, kg_index, cfg)
         alphas.append(alpha)
-        g_contrib = group_score_by_id.get(grp_id, 0.0) ** alpha if grp_id else 1.0
+        # Multiple memberships are alternatives, not independent evidence.
+        # Use the strongest mapped group contribution once; never sum them.
+        best_group_score = max(
+            (group_score_by_id.get(grp_id, 0.0) for grp_id in grp_ids),
+            default=0.0,
+        )
+        g_contrib = best_group_score ** alpha if grp_ids else 1.0
         s = s_scores[i] if i < len(s_scores) else 0.0
         posteriors.append(s * g_contrib)
 
@@ -128,8 +129,8 @@ def reconcile(
 
     # Disagreement check
     disagreement = False
-    top_sub_group = top_sub.get("group_id") or top_sub.get("mondo_group_id") or kg_index.disease_group.get(top_sub["disease_id"], "")
-    if top_sub_group != top_grp["disease_id"]:
+    top_sub_groups = set(group_ids_for_row(top_sub, kg_index))
+    if str(top_grp["disease_id"]) not in top_sub_groups:
         disagreement = True
 
     tiebreaker = None
@@ -165,12 +166,9 @@ def _run_group_tiebreaker(
     group_id = top_group_row["disease_id"]
     group_name = top_group_row["disease_name"]
 
-    subtype_group_id = (
-        top_subtype_row.get("group_id")
-        or top_subtype_row.get("mondo_group_id")
-        or kg_index.disease_group.get(subtype_id, "")
-    )
-    subtype_group_name = kg_index.disease_name.get(subtype_group_id, subtype_group_id)
+    subtype_memberships = memberships_for_disease(kg_index, subtype_id)
+    subtype_group_id = " | ".join(gid for gid, _ in subtype_memberships)
+    subtype_group_name = " | ".join(name for _, name in subtype_memberships)
 
     group_hallmarks = kg_index.disease_hallmark_names.get(group_id, [])[:10]
     subtype_card = kg_index.disease_cards.get(subtype_id, "")

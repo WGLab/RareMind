@@ -115,6 +115,9 @@ class PatientCaseState(BaseModel):
     testing: Any = Field(default_factory=list)
     gene_mentions: List[Dict[str, Any]] = Field(default_factory=list)
     vcf_summary: List[Dict[str, Any]] = Field(default_factory=list)
+    extraction_diagnostics: Dict[str, Any] = Field(default_factory=dict)
+    family_history_sanitization: Dict[str, Any] = Field(default_factory=dict)
+    extracted_entities: List[Dict[str, Any]] = Field(default_factory=list)
 
     # normalized + derived
     normalized_hpo: List[NormalizedPhenotype] = Field(default_factory=list)

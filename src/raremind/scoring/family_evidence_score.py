@@ -207,22 +207,26 @@ def _family_disease_support(family: FamilyEvidence, disease_id: str, kg_index: K
     if not family.diseases:
         return 0.0
     disease_name = _clean_text(kg_index.disease_name.get(disease_id, disease_id))
-    group_id = kg_index.disease_group.get(disease_id, "") or disease_id
-    group_name = _clean_text(kg_index.disease_name.get(group_id, group_id))
+    group_ids = list(kg_index.disease_groups.get(disease_id) or [disease_id])
+    group_names = [
+        _clean_text(kg_index.disease_name.get(group_id, group_id))
+        for group_id in group_ids
+    ]
 
     best = 0.0
     for fam_disease in family.diseases:
         fam = _clean_text(fam_disease)
         if not fam:
             continue
-        if fam == disease_name or fam == group_name:
+        if fam == disease_name or fam in group_names:
             best = max(best, 1.0)
         else:
-            best = max(
-                best,
-                fuzz.token_set_ratio(fam, disease_name) / 100.0,
-                fuzz.token_set_ratio(fam, group_name) / 100.0,
+            similarities = [fuzz.token_set_ratio(fam, disease_name) / 100.0]
+            similarities.extend(
+                fuzz.token_set_ratio(fam, group_name) / 100.0
+                for group_name in group_names
             )
+            best = max(best, *similarities)
     if best >= 0.90:
         return 1.0
     if best >= 0.75:

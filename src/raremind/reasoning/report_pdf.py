@@ -1,4 +1,4 @@
-"""Professional PDF rendering for Stage 9A/9B clinical review reports."""
+"""Professional PDF rendering for the group-level Stage 9 clinical report."""
 from __future__ import annotations
 
 import re
@@ -131,9 +131,9 @@ def render_stage9_pdf(
             self._saved_page_states: list[dict[str, Any]] = []
 
     level_title = (
-        "RareMind Stage 9A Group-level Clinical Review"
-        if report_level == "a"
-        else "RareMind Stage 9B Subtype-level Clinical Review"
+        "RareMind Stage 9 Group-level Clinical Review"
+        if report_level in {"a", "group"}
+        else "RareMind Stage 9 Clinical Review"
     )
     doc = BaseDocTemplate(
         str(output), pagesize=letter, rightMargin=0.65 * inch, leftMargin=0.65 * inch,
@@ -146,18 +146,33 @@ def render_stage9_pdf(
 
     case_signal = report.get("case_signal", {}) or {}
     signal_interpretation = case_signal.get("interpretation", {}) or {}
-    predicted = _safe(case_signal.get("predicted_class", "not available")).replace("_", " ")
-    category = _safe(case_signal.get("signal_category", "not available"))
-    score = case_signal.get("confidence_score")
-    score_text = f"{float(score):.1f}/100" if score is not None else "not available"
-    signal_summary = _safe(signal_interpretation.get("summary", "No Stage 3.5 summary available."))
+    predicted = _safe(
+        case_signal.get("case_signal_class")
+        or case_signal.get("predicted_class", "not available")
+    ).replace("_", " ")
+    confidence = _safe(
+        case_signal.get("classification_confidence")
+        or case_signal.get("signal_category")
+        or "not available"
+    )
+    review_value = case_signal.get("review_required")
+    review_required = "not available" if review_value is None else "yes" if review_value else "no"
+    signal_summary = _safe(
+        case_signal.get("summary")
+        or signal_interpretation.get("summary", "No Stage 3.5 summary available.")
+    )
+    rankability = _safe(case_signal.get("diagnostic_rankability", "not available")).replace("_", " ")
+    testing_assessment = _safe(case_signal.get("testing_assessment", "not available")).replace("_", " ")
     top_notice = (
         "Decision-support output for professional review. Rankings and confidence values are relative "
         "pipeline signals, not diagnostic probabilities. Verify all findings against the source record."
-        f"<br/><br/><b>Stage 3.5 case signal:</b> {escape(predicted)} | {escape(category)} | "
-        f"{escape(score_text)} (uncalibrated)<br/>{_inline_markup(signal_summary)}"
+        f"<br/><br/><b>Stage 3.5 case signal:</b> {escape(predicted)} | "
+        f"confidence: {escape(confidence)} | review required: {escape(review_required)}"
+        f"<br/><b>Rankability:</b> {escape(rankability)} | "
+        f"<b>Testing assessment:</b> {escape(testing_assessment)}"
+        f"<br/>{_inline_markup(signal_summary)}"
     )
-    level_name = "Group-level differential" if report_level == "a" else "Subtype-level differential"
+    level_name = "Group-level differential" if report_level in {"a", "group"} else "Clinical differential"
     story: list[Any] = [
         Paragraph(level_title, styles["title"]),
         Paragraph(f"{level_name} | Case {escape(_safe(case_id))}", styles["subtitle"]),
@@ -180,7 +195,12 @@ def render_stage9_pdf(
         story.extend([Paragraph("Family history assessment", styles["section"]), *_paragraphs(family, styles)])
     story.append(Paragraph("Stage 3.5 case-signal assessment", styles["section"]))
     story.extend(_paragraphs(signal_summary, styles))
-    reasons = signal_interpretation.get("reasons", []) or []
+    reasons = (
+        case_signal.get("clinical_evidence_for_genetic_signal", [])
+        or case_signal.get("clinical_evidence_for_control_or_acquired_signal", [])
+        or signal_interpretation.get("reasons", [])
+        or []
+    )
     if reasons:
         story.append(Paragraph("Reasons", styles["minor_heading"]))
         for reason in reasons:
@@ -188,17 +208,22 @@ def render_stage9_pdf(
     caveat = signal_interpretation.get("caveat")
     if caveat:
         story.append(Paragraph(f"<b>Caveat:</b> {_inline_markup(caveat)}", styles["body"]))
+    uncertainty = case_signal.get("documentation_gaps", []) or signal_interpretation.get("uncertainty", []) or []
+    if uncertainty:
+        story.append(Paragraph("Uncertainty", styles["minor_heading"]))
+        for item in uncertainty:
+            story.append(Paragraph(f"&bull;&nbsp;{_inline_markup(item)}", styles["body"]))
 
     cards = report.get("top_candidates", []) or []
     assessments = report.get("clinical_assessments", []) or []
     assessment_by_id = {str(item.get("disease_id")): item for item in assessments}
-    story.append(Paragraph(f"Top {len(cards)} {'disease groups' if report_level == 'a' else 'exact subtypes'}", styles["section"]))
+    story.append(Paragraph(f"Top {len(cards)} {'disease groups' if report_level in {'a', 'group'} else 'candidates'}", styles["section"]))
     for card in cards:
         candidate_id = str(card.get("disease_id", ""))
         rank = card.get("final_rank", "")
         heading = f"{rank}. {_safe(card.get('disease_name', candidate_id))} ({candidate_id})"
         block: list[Any] = [Paragraph(_inline_markup(heading), styles["candidate"])]
-        if report_level == "a" and card.get("representative_subtypes"):
+        if report_level in {"a", "group"} and card.get("representative_subtypes"):
             rows = [[Paragraph("Representative subtype", styles["small"]), Paragraph("Exact rank", styles["small"])]]
             for subtype in card["representative_subtypes"]:
                 rows.append([

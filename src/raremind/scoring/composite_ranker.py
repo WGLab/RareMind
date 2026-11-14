@@ -51,7 +51,12 @@ def _min_max_rescale(values: np.ndarray, tie_floor: float = 0.5) -> np.ndarray:
     lo = float(values.min())
     hi = float(values.max())
     if hi <= lo:
-        return np.full_like(values, fill_value=tie_floor, dtype=np.float32)
+        # Preserve the distinction between no evidence and equal positive
+        # evidence. Equal positive support is real but non-discriminative; it
+        # should remain positive so the Stage-3 gate can identify a flat
+        # non-rankable profile. An all-zero vector remains zero.
+        fill = tie_floor if hi > 0.0 else 0.0
+        return np.full_like(values, fill_value=fill, dtype=np.float32)
     return (values - lo) / (hi - lo)
 
 
@@ -189,8 +194,10 @@ def score_candidates(
     rows: List[Dict[str, Any]] = []
     for did in candidate_ids:
         name = kg_index.disease_name.get(did, did)
-        group_id = kg_index.disease_group.get(did, "") or did
-        group_name = kg_index.disease_name.get(group_id, group_id)
+        group_ids = list(kg_index.disease_groups.get(did) or [did])
+        group_names = list(kg_index.disease_group_names.get(did) or [
+            kg_index.disease_name.get(gid, gid) for gid in group_ids
+        ])
 
         pheno = phenotype_score(
             did,
@@ -238,8 +245,9 @@ def score_candidates(
         rows.append({
             "disease_id": did,
             "disease_name": name,
-            "group_id": group_id,
-            "group_name": group_name,
+            "group_ids": group_ids,
+            "group_names": group_names,
+            "n_groups": len(group_ids),
             "raw_phenotype_score": pheno["phenotype_score"],
             "phenotype_raw_sum": pheno.get("raw_score_sum", 0.0),
             "negation_penalty": pheno.get("negation_penalty", 0.0),
@@ -282,7 +290,7 @@ def score_candidates(
     if len(df) == 0:
         # Return empty frame with expected columns to avoid downstream crashes
         empty_cols = [
-            "disease_id", "disease_name", "group_id", "group_name",
+            "disease_id", "disease_name", "group_ids", "group_names", "n_groups",
             "raw_phenotype_score", "phenotype_raw_sum", "negation_penalty",
             "raw_genotype_score", "raw_inheritance_score", "raw_demographics_score",
             "raw_family_evidence_score", "raw_pedigree_mode_score",
@@ -306,8 +314,8 @@ def score_candidates(
         return pd.DataFrame(columns=empty_cols)
 
     # Rescale
-    df["phenotype_score"] = _log_min_max_rescale(df["raw_phenotype_score"].values.astype(float), tie_floor=0.0)
-    df["cases_score"] = _log_min_max_rescale(df["raw_cases_score"].values.astype(float), tie_floor=0.0)
+    df["phenotype_score"] = _log_min_max_rescale(df["raw_phenotype_score"].values.astype(float), tie_floor=1.0)
+    df["cases_score"] = _log_min_max_rescale(df["raw_cases_score"].values.astype(float), tie_floor=1.0)
     if gene_evidence_policy == "negative_only":
         raw_genotype = df["raw_genotype_score"].values.astype(float)
         neg = np.minimum(raw_genotype, 0.0)
@@ -320,13 +328,13 @@ def score_candidates(
     df["family_evidence_score"] = 0.0
     df["inheritance_score"] = 0.0
     df["demographics_score"] = _min_max_rescale(df["raw_demographics_score"].values.astype(float), tie_floor=0.0)
-    df["specific_signal_score"] = _min_max_rescale(df["raw_specific_signal_score"].values.astype(float), tie_floor=0.0)
-    df["incongruity_match_score"] = _min_max_rescale(df["raw_incongruity_match_score"].values.astype(float), tie_floor=0.0)
-    df["cooccurrence_pairs_score"] = _min_max_rescale(df["raw_cooccurrence_pairs_score"].values.astype(float), tie_floor=0.0)
-    df["semantic_similarity_score"] = _min_max_rescale(df["raw_semantic_similarity_score"].values.astype(float), tie_floor=0.0)
-    df["phenotype_profile_score"] = _min_max_rescale(df["raw_phenotype_profile_score"].values.astype(float), tie_floor=0.0)
+    df["specific_signal_score"] = _min_max_rescale(df["raw_specific_signal_score"].values.astype(float), tie_floor=1.0)
+    df["incongruity_match_score"] = _min_max_rescale(df["raw_incongruity_match_score"].values.astype(float), tie_floor=1.0)
+    df["cooccurrence_pairs_score"] = _min_max_rescale(df["raw_cooccurrence_pairs_score"].values.astype(float), tie_floor=1.0)
+    df["semantic_similarity_score"] = _min_max_rescale(df["raw_semantic_similarity_score"].values.astype(float), tie_floor=1.0)
+    df["phenotype_profile_score"] = _min_max_rescale(df["raw_phenotype_profile_score"].values.astype(float), tie_floor=1.0)
     df["generic_guard_score"] = _min_max_rescale(df["raw_generic_guard_score"].values.astype(float), tie_floor=0.0)
-    df["anchor_cluster_score"] = _min_max_rescale(df["raw_anchor_cluster_score"].values.astype(float), tie_floor=0.0)
+    df["anchor_cluster_score"] = _min_max_rescale(df["raw_anchor_cluster_score"].values.astype(float), tie_floor=1.0)
 
     # Combine
     def _total(row: pd.Series) -> float:

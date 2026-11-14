@@ -15,7 +15,7 @@
 #          --mem=64G \
 #          --time=5-00:00:00 \
 #          --wrap="bash /home/nguyenqm/projects/RareMind/scripts/run_agents.sh \
-#                    --input_dir /home/nguyenqm/projects/rare_dx_mcp/inputs \
+#                    --input_dir /home/nguyenqm/projects/RareMind/inputs \
 #                    --dataset HMS \
 #                    --output_dir /home/nguyenqm/projects/RareMind/outputs \
 #                    --config /home/nguyenqm/projects/RareMind/configs/default.yaml \
@@ -49,6 +49,9 @@ NUM_SHARDS=""          # normally derived from SLURM_ARRAY_TASK_COUNT
 GENOMICS_RESULTS_DIR=""
 GENOMICS_COMMAND=""
 TEXT_MODEL=""          # e.g. Qwen/Qwen3-8B
+WORKFLOW="all"         # extract | rank-original | case-signal | rank-final | all
+START_STAGE=""         # preferred start; invalid prerequisites recover automatically
+FORCE_STAGES=""        # optional comma-separated invalidation point(s)
 
 # Boolean flags
 VERBOSE=""
@@ -85,6 +88,13 @@ Optional:
   --genomics_command CMD       Async command template for missing VCF results
   --text_model NAME            Override cfg.models.text_llm.model_name
                                e.g. Qwen/Qwen3-8B
+  --workflow NAME              extract | rank-original | case-signal | rank-final | all
+                               (default: all)
+  --start_stage N              Prefer to start at Stage N. Missing, empty, or
+                               corrupt prerequisite checkpoints are regenerated.
+                               Stage 10 resolves to the coupled Stage 9/10 bundle.
+  --force_stages LIST          Recompute comma-separated stages and downstream
+                               dependencies, e.g. 6 or 9,10
   --no_vision_prefetch         Skip vision prefetch; run inline instead
   --overwrite_vision_cache     Re-run vision even if cached JSON exists
   --no_stage1_prefetch         Skip batched Stage 1 text extraction
@@ -110,6 +120,11 @@ while [[ $# -gt 0 ]]; do
         --genomics_results_dir)   GENOMICS_RESULTS_DIR="$2";  shift 2 ;;
         --genomics_command)       GENOMICS_COMMAND="$2";      shift 2 ;;
         --text_model)             TEXT_MODEL="$2";            shift 2 ;;
+        --workflow)               WORKFLOW="$2";              shift 2 ;;
+        --start_stage|--start-stage)
+                                   START_STAGE="$2";           shift 2 ;;
+        --force_stages|--force-stages)
+                                   FORCE_STAGES="$2";          shift 2 ;;
         --no_vision_prefetch)     NO_VISION_PREFETCH="1";     shift   ;;
         --overwrite_vision_cache) OVERWRITE_VISION_CACHE="1"; shift   ;;
         --no_stage1_prefetch)     NO_STAGE1_PREFETCH="1";     shift   ;;
@@ -196,7 +211,9 @@ fi
 if [[ -n "$CONTROL" ]]; then
     echo " Mode    : control (stop after Stage 3.5)"
 else
-    echo " Mode    : full pipeline"
+    echo " Workflow: $WORKFLOW"
+    echo " Start   : ${START_STAGE:-1}"
+    echo " Forced  : ${FORCE_STAGES:-none}"
 fi
 echo "======================================================="
 
@@ -214,6 +231,7 @@ PYTHON_ARGS=(
     --input_dir  "$INPUT_DIR"
     --dataset    "$DATASET"
     --output_dir "$OUTPUT_DIR"
+    --workflow   "$WORKFLOW"
 )
 
 [[ -n "$CASE_ID"              ]] && PYTHON_ARGS+=(--case_id             "$CASE_ID")
@@ -223,6 +241,8 @@ PYTHON_ARGS=(
 [[ -n "$GENOMICS_RESULTS_DIR" ]] && PYTHON_ARGS+=(--genomics_results_dir "$GENOMICS_RESULTS_DIR")
 [[ -n "$GENOMICS_COMMAND"     ]] && PYTHON_ARGS+=(--genomics_command    "$GENOMICS_COMMAND")
 [[ -n "$TEXT_MODEL"           ]] && PYTHON_ARGS+=(--text_model          "$TEXT_MODEL")
+[[ -n "$START_STAGE"          ]] && PYTHON_ARGS+=(--start_stage         "$START_STAGE")
+[[ -n "$FORCE_STAGES"         ]] && PYTHON_ARGS+=(--force_stages        "$FORCE_STAGES")
 
 [[ -n "$NO_VISION_PREFETCH"     ]] && PYTHON_ARGS+=(--no_vision_prefetch)
 [[ -n "$OVERWRITE_VISION_CACHE" ]] && PYTHON_ARGS+=(--overwrite_vision_cache)

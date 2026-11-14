@@ -10,11 +10,18 @@ from __future__ import annotations
 import json
 import logging
 import re
+from copy import copy
 from typing import Any, Dict, List, Union
 from tqdm import tqdm
 import orjson
 
 logger = logging.getLogger(__name__)
+
+
+CONTEXT_TRUNCATION_MARKER = (
+    "\n\n[... INPUT TRUNCATED TO FIT MODEL CONTEXT; "
+    "BEGINNING AND END RETAINED ...]\n\n"
+)
 
 
 def clean_output(text: str, task: str = "running") -> str:
@@ -100,6 +107,12 @@ class VllmClient:
             dtype="auto",
         )
 
+        # Read the effective context configured by vLLM rather than trusting
+        # tokenizer.model_max_length, which is often an enormous sentinel.
+        self.max_model_len = self._resolve_max_model_len()
+        self.context_safety_margin = 64
+        self.minimum_output_tokens = min(512, max_tokens)
+
         self.sampling_params = SamplingParams(
             temperature=temperature,
             max_tokens=max_tokens,
@@ -119,6 +132,128 @@ class VllmClient:
                 stop_ids.append(tid)
         return stop_ids
 
+    def _resolve_max_model_len(self) -> int | None:
+        """Return vLLM's effective model context length when available."""
+        candidates = [
+            getattr(getattr(self.llm, "llm_engine", None), "model_config", None),
+            getattr(getattr(self.llm, "engine", None), "model_config", None),
+            getattr(self.llm, "model_config", None),
+        ]
+        for config in candidates:
+            value = getattr(config, "max_model_len", None)
+            if value is not None:
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    pass
+        return None
+
+    def _token_ids(self, text: str) -> List[int]:
+        encoded = self.tokenizer.encode(text, add_special_tokens=False)
+        return list(encoded)
+
+    def _fit_user_to_context(self, system: str, user: str) -> tuple[str, Dict[str, Any]]:
+        """Explicitly shorten only overlong user input, preserving both ends.
+
+        Stage 1 notes can exceed the model context after extraction instructions
+        and sentence-level context flags are added. vLLM otherwise raises before
+        generation. Normal prompts are returned byte-for-byte unchanged. For an
+        prompt under context pressure, the output allowance is reduced first so
+        the complete input is retained. Only when fewer than the minimum safe
+        output tokens remain are the beginning and end of the user message kept
+        with an explicit truncation marker.
+        """
+        prompt = self._build_prompt(system, user)
+        original_prompt_tokens = len(self._token_ids(prompt))
+        if not self.max_model_len:
+            return user, {
+                "truncated": False,
+                "original_prompt_tokens": original_prompt_tokens,
+                "final_prompt_tokens": original_prompt_tokens,
+            }
+
+        available_output = (
+            int(self.max_model_len)
+            - original_prompt_tokens
+            - self.context_safety_margin
+        )
+        minimum_output = min(
+            int(self.max_tokens),
+            int(getattr(self, "minimum_output_tokens", 512)),
+        )
+        if available_output >= minimum_output:
+            effective_output = min(int(self.max_tokens), available_output)
+            if effective_output < int(self.max_tokens):
+                logger.warning(
+                    "Reduced LLM output allowance from %d to %d tokens to retain "
+                    "the complete %d-token input (context=%d, safety_margin=%d)",
+                    self.max_tokens,
+                    effective_output,
+                    original_prompt_tokens,
+                    self.max_model_len,
+                    self.context_safety_margin,
+                )
+            return user, {
+                "truncated": False,
+                "original_prompt_tokens": original_prompt_tokens,
+                "final_prompt_tokens": original_prompt_tokens,
+                "effective_max_tokens": effective_output,
+            }
+
+        prompt_limit = max(
+            1,
+            int(self.max_model_len) - minimum_output - self.context_safety_margin,
+        )
+
+        empty_prompt_tokens = len(self._token_ids(self._build_prompt(system, "")))
+        marker_ids = self._token_ids(CONTEXT_TRUNCATION_MARKER)
+        user_ids = self._token_ids(user)
+        keep = max(2, prompt_limit - empty_prompt_tokens - len(marker_ids) - 8)
+        head_count = max(1, keep // 2)
+        tail_count = max(1, keep - head_count)
+
+        fitted = (
+            self.tokenizer.decode(user_ids[:head_count], skip_special_tokens=True)
+            + CONTEXT_TRUNCATION_MARKER
+            + self.tokenizer.decode(user_ids[-tail_count:], skip_special_tokens=True)
+        )
+        final_prompt_tokens = len(self._token_ids(self._build_prompt(system, fitted)))
+
+        # Tokenization after decode can vary slightly. Reduce the retained ends
+        # until the rendered chat prompt is safely within the target.
+        while final_prompt_tokens > prompt_limit and keep > 2:
+            overflow = final_prompt_tokens - prompt_limit
+            keep = max(2, keep - overflow - 8)
+            head_count = max(1, keep // 2)
+            tail_count = max(1, keep - head_count)
+            fitted = (
+                self.tokenizer.decode(user_ids[:head_count], skip_special_tokens=True)
+                + CONTEXT_TRUNCATION_MARKER
+                + self.tokenizer.decode(user_ids[-tail_count:], skip_special_tokens=True)
+            )
+            final_prompt_tokens = len(self._token_ids(self._build_prompt(system, fitted)))
+
+        logger.warning(
+            "Truncated overlong LLM input from %d to %d prompt tokens "
+            "(context=%d, reserved_output=%d, safety_margin=%d)",
+            original_prompt_tokens,
+            final_prompt_tokens,
+            self.max_model_len,
+            minimum_output,
+            self.context_safety_margin,
+        )
+        return fitted, {
+            "truncated": True,
+            "original_prompt_tokens": original_prompt_tokens,
+            "final_prompt_tokens": final_prompt_tokens,
+            "effective_max_tokens": minimum_output,
+        }
+
+    def _sampling_params_with_limit(self, max_tokens: int):
+        params = copy(self.sampling_params)
+        params.max_tokens = int(max_tokens)
+        return params
+
     def _build_prompt(self, system: str, user: str) -> str:
         messages = [
             {"role": "system", "content": system},
@@ -132,8 +267,12 @@ class VllmClient:
         )
 
     def chat(self, system: str, user: str, task: str = "running") -> Any:
-        prompt = self._build_prompt(system, user)
-        outputs = self.llm.generate([prompt], self.sampling_params, use_tqdm=False)
+        fitted_user, audit = self._fit_user_to_context(system, user)
+        prompt = self._build_prompt(system, fitted_user)
+        sampling = self._sampling_params_with_limit(
+            audit.get("effective_max_tokens", self.max_tokens)
+        )
+        outputs = self.llm.generate([prompt], sampling, use_tqdm=False)
         return clean_output(outputs[0].outputs[0].text, task=task)
 
     def chat_batch(
@@ -148,8 +287,15 @@ class VllmClient:
 
         for i in tqdm(range(0, len(users), cap)):
             chunk = users[i : i + cap]
-            prompts = [self._build_prompt(system, u) for u in chunk]
-            outs = self.llm.generate(prompts, self.sampling_params, use_tqdm=False)
+            fitted_and_audits = [self._fit_user_to_context(system, u) for u in chunk]
+            prompts = [self._build_prompt(system, item[0]) for item in fitted_and_audits]
+            sampling = [
+                self._sampling_params_with_limit(
+                    item[1].get("effective_max_tokens", self.max_tokens)
+                )
+                for item in fitted_and_audits
+            ]
+            outs = self.llm.generate(prompts, sampling, use_tqdm=False)
             for o in outs:
                 results.append(clean_output(o.outputs[0].text, task=task))
 

@@ -284,6 +284,75 @@ def _extract_overall(text: str, fallback: str) -> tuple[str, str]:
     return fallback or "No overall assessment was available.", "stage5_fallback"
 
 
+def _guard_group_subtype_resolution(
+    text: str,
+    card: dict,
+    all_cards: list[dict],
+    pairwise: list[dict] | None = None,
+) -> tuple[str, bool]:
+    """Replace a contaminated subtype section with the authorized rank list.
+
+    Group pairwise context necessarily names competing diseases. Smaller models
+    can occasionally relabel those competitors as subtypes. The structured
+    membership list is authoritative, so the presentation layer deterministically
+    rejects that specific error without changing any rank.
+    """
+    pattern = re.compile(
+        r"(^SUBTYPE\s+RESOLUTION\s*:\s*)(.*?)"
+        r"(?=^\s*(?:RELATIVE\s+PRIORITIZATION|INFORMATION\s+TO\s+CLARIFY|"
+        r"OVERALL\s+ASSESSMENT)\s*:|\Z)",
+        flags=re.I | re.M | re.S,
+    )
+    match = pattern.search(text)
+    if not match:
+        return text, False
+    body = match.group(2).casefold()
+    allowed_ids = {
+        str(item.get("disease_id", "")).casefold()
+        for item in card.get("representative_subtypes", [])
+    }
+    competitors = [
+        (str(other.get("disease_id", "")).strip(),
+         str(other.get("disease_name", "")).strip())
+        for other in all_cards
+    ]
+    for comparison in pairwise or []:
+        competitors.extend([
+            (str(comparison.get("disease_a_id", "")).strip(),
+             str(comparison.get("disease_a_name", "")).strip()),
+            (str(comparison.get("disease_b_id", "")).strip(),
+             str(comparison.get("disease_b_name", "")).strip()),
+        ])
+    unauthorized = []
+    for other_id, other_name in competitors:
+        if other_id.casefold() in allowed_ids:
+            continue
+        if ((other_id and other_id.casefold() in body)
+                or (other_name and other_name.casefold() in body)):
+            unauthorized.append(other_name or other_id)
+    if not unauthorized:
+        return text, False
+
+    representatives = card.get("representative_subtypes", [])
+    lines = ["SUBTYPE RESOLUTION:"]
+    if representatives:
+        lines.append("The ranked representatives assigned to this group are:")
+        for item in representatives:
+            name = str(item.get("disease_name") or item.get("disease_id") or "Unknown")
+            rank = item.get("subtype_rank")
+            rank_text = f"final exact rank {rank}" if rank is not None else "rank unavailable"
+            lines.append(f"- **{name}** ({rank_text})")
+        lines.append(
+            f"No other ranked disease group is classified as a subtype of "
+            f"**{card.get('disease_name', card.get('disease_id', 'this group'))}** "
+            "in this report."
+        )
+    else:
+        lines.append("No representative subtype was available in the final ranking.")
+    replacement = "\n".join(lines) + "\n\n"
+    return text[:match.start()] + replacement + text[match.end():], True
+
+
 def build_synthesis_prompt(summary: str, family: str, assessments: list[dict],
                            state: Any, reconciled: dict) -> str:
     return _render_prompt('differential_synthesis.txt',
@@ -298,7 +367,8 @@ def build_synthesis_prompt(summary: str, family: str, assessments: list[dict],
 
 
 def build_next_steps_prompt(summary: str, family: str, cards: list[dict],
-                            audit_by_id: dict, kg: dict, state: Any) -> str:
+                            audit_by_id: dict, kg: dict, state: Any,
+                            structured_next_steps: list[dict] | None = None) -> str:
     management = []
     for card in cards[:5]:
         group_context = (
@@ -334,6 +404,7 @@ def build_next_steps_prompt(summary: str, family: str, cards: list[dict],
         patient_summary=summary,
         family_summary=family,
         management=_dump(management),
+        structured_next_steps=_dump(structured_next_steps or []),
         testing=fmt_testing(_get(state, 'testing', [])),
         family_history=_dump(_get(state, 'family_history', [])),
     )
@@ -715,7 +786,8 @@ def _assemble_report(state, cards, summary, family, assessments, synthesis, next
 
 async def _run_synthesis_async(patient_state, top_cards, final_df, audit_results,
                                reconciled, kg, llm, pairwise_subtype, config,
-                               report_level="subtype"):
+                               report_level="subtype",
+                               structured_next_steps=None):
     audit_by_id = {a["disease_id"]: a for a in audit_results}
     pairwise = pairwise_subtype if pairwise_subtype is not None else _get(patient_state, "pairwise_results_subtype", [])
     budgets = {**TOKEN_DEFAULTS, **dict(_get(config, "token_budgets", {}) or {})}
@@ -758,7 +830,14 @@ async def _run_synthesis_async(patient_state, top_cards, final_df, audit_results
         candidate_texts = await runner.run(wave2, wave=2)
         assessments = []
         overall_inputs = []
+        subtype_guarded = []
         for card, text in zip(top_cards, candidate_texts):
+            if report_level == "group":
+                text, guarded = _guard_group_subtype_resolution(
+                    text, card, top_cards, pairwise or [],
+                )
+                if guarded:
+                    subtype_guarded.append(str(card.get("disease_id", "")))
             overall, source = _extract_overall(text, card.get("key_distinguishing_note", ""))
             assessments.append({
                 "disease_id": card["disease_id"], "final_rank": card["final_rank"],
@@ -773,7 +852,7 @@ async def _run_synthesis_async(patient_state, top_cards, final_df, audit_results
             Request("differential_synthesis", build_synthesis_prompt(summary, family, overall_inputs,
                 patient_state, reconciled), int(budgets["differential_synthesis"])),
             Request("next_steps", build_next_steps_prompt(summary, family, top_cards, audit_by_id,
-                kg, patient_state), int(budgets["next_steps"])),
+                kg, patient_state, structured_next_steps), int(budgets["next_steps"])),
         ], wave=3)
         warnings = [f"{c['label']}: output reached token limit; review completeness."
                     for c in runner.calls if c["possibly_truncated"]]
@@ -790,8 +869,13 @@ async def _run_synthesis_async(patient_state, top_cards, final_df, audit_results
         )
         warnings.extend(f"{a['disease_id']}: missing OVERALL ASSESSMENT heading; upstream fallback used."
                         for a in assessments if a["overall_assessment_source"] == "stage5_fallback")
+        warnings.extend(
+            f"{disease_id}: unrelated competing groups were removed from SUBTYPE RESOLUTION."
+            for disease_id in subtype_guarded
+        )
         metadata = {
             "status": "complete_with_warnings" if warnings else "complete",
+            "prompt_version": "stage9_group_only_v4_final_fusion",
             "model": runner.model, "backend": runner.backend,
             "temperature": runner.temperature, "calls": runner.calls,
             "n_calls": len(runner.calls), "n_waves": 3,

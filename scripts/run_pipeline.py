@@ -9,9 +9,8 @@ Expected input layout:
 
 Output:
   <output_dir>/<dataset>/<case_id>/stage*.json|tsv
-  <output_dir>/<dataset>/<case_id>/stage9_reasoning_report.{json,txt}
-  <output_dir>/<dataset>/<case_id>/stage9a_group_reasoning_report.{json,txt,pdf}
-  <output_dir>/<dataset>/<case_id>/stage9b_subtype_reasoning_report.{json,txt,pdf}
+  <output_dir>/<dataset>/<case_id>/stage9_reasoning_report.{json,txt,pdf}
+  <output_dir>/<dataset>/<case_id>/stage9a_group_ranking.tsv
   <output_dir>/<dataset>/<case_id>/stage10_next_steps.tsv
   <output_dir>/<dataset>/<case_id>/rank_trajectory.tsv
 """
@@ -30,6 +29,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from raremind.core.config import load_config
 from raremind.core.logging import setup_logger
 from raremind.orchestration.host import RareMindHost
+from raremind.orchestration.workflow import (
+    WORKFLOW_END_STAGE,
+    parse_force_stages,
+    resolve_execution_plan,
+)
+from raremind.orchestration.completion import case_complete_for_workflow
 from raremind.genomics.adapters import discover_genomics_result
 from raremind.pipeline.vision_prefetch import prefetch_vision_for_cases
 
@@ -154,9 +159,37 @@ def main() -> int:
         "--resume",
         action="store_true",
         help=(
-            "Resume incomplete cases: reuse valid Stage 9/10 outputs, continue "
-            "Stage-8-complete cases at Stage 9, and reuse Stage 1 prefetch for "
-            "cases that must restart upstream."
+            "Preflight the selected cohort, exclude cases already complete for "
+            "the requested workflow, and run only unfinished/invalid cases. "
+            "Missing prerequisites recover automatically and Stage 1 prefetch "
+            "is reused when possible."
+        ),
+    )
+    parser.add_argument(
+        "--workflow",
+        choices=tuple(WORKFLOW_END_STAGE),
+        default="all",
+        help=(
+            "Requested product: extract (Stages 1-2), rank-original (1-3), "
+            "case-signal (Stage 3.5 only, recovering 1-3 if needed), "
+            "rank-final (1-8), or all (1-10; default)."
+        ),
+    )
+    parser.add_argument(
+        "--start_stage", "--start-stage",
+        dest="start_stage", type=int, default=None,
+        help=(
+            "Prefer to begin at this stage using valid earlier checkpoints; "
+            "invalid prerequisites are regenerated automatically. Use "
+            "--workflow all --start-stage 9 for Stage 9/10 only."
+        ),
+    )
+    parser.add_argument(
+        "--force_stages", "--force-stages",
+        dest="force_stages", action="append", default=[],
+        help=(
+            "Comma-separated stages to recompute with their downstream dependencies. "
+            "Stages 9 and 10 are treated as one reporting bundle."
         ),
     )
     parser.add_argument(
@@ -205,9 +238,24 @@ def main() -> int:
     args = parser.parse_args()
 
     logger = setup_logger(level=logging.DEBUG if args.verbose else logging.INFO)
-    if args.control and args.resume:
+    try:
+        force_stages = parse_force_stages(args.force_stages)
+        plan = resolve_execution_plan(
+            workflow=args.workflow, start_stage=args.start_stage,
+            force_stages=force_stages, control=args.control,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if plan.get("case_signal_only"):
         logger.info(
-            "--control ignores Stage 8 resume checkpoints and reruns only Stages 1-3.5."
+            "Execution plan: workflow=case-signal, run Stage 3.5 only "
+            "(recover Stages 1-3 per case when required)"
+        )
+    else:
+        logger.info(
+            "Execution plan: workflow=%s, scheduled Stages %s-%s%s",
+            plan["workflow"], plan["start_stage"], plan["end_stage"],
+            f", forced={plan['force_stages']}" if plan["force_stages"] else "",
         )
     cfg = load_config(args.config)
     if args.text_model:
@@ -298,7 +346,69 @@ def main() -> int:
             "vision_json_path": str(case_out / "stage1_vision_prefetch.json") if image_path else None,
         })
 
-    if args.resume and not args.control:
+    # In resume mode, perform one lightweight endpoint preflight before model
+    # loading. Completed cases never enter the expensive per-case loop. Because
+    # case_ids were sharded above, this naturally filters only the active shard.
+    skipped_complete_ids = []
+    if args.resume and not plan["force_stages"]:
+        next_steps_enabled = bool(_cfg_get(_cfg_get(cfg, "next_steps", {}), "enabled", True))
+        case_signal_gating = _cfg_get(_cfg_get(cfg, "case_signal", {}), "gating", {}) or {}
+        pending_cases = []
+        for case in case_inputs:
+            if case_complete_for_workflow(
+                case["output_dir"],
+                case_id=case["case_id"],
+                workflow=plan["workflow"],
+                control=plan["control"],
+                next_steps_enabled=next_steps_enabled,
+                case_signal_gating=case_signal_gating,
+            ):
+                skipped_complete_ids.append(case["case_id"])
+            else:
+                pending_cases.append(case)
+        logger.info(
+            "Resume preflight: %s already complete for workflow=%s; %s pending",
+            len(skipped_complete_ids), plan["workflow"], len(pending_cases),
+        )
+        case_inputs = pending_cases
+        if not case_inputs:
+            logger.info(
+                "All selected cases are already complete; no model loading or "
+                "patient loop is required."
+            )
+            return 0
+
+    # Resolve prerequisite recovery independently for every case.  This keeps
+    # mixed shards efficient: complete cases honor the requested start while a
+    # case with a missing/corrupt checkpoint moves back only as far as needed.
+    for case in case_inputs:
+        effective_start, invalid = RareMindHost.recover_start_stage(
+            case["output_dir"], plan["start_stage"]
+        )
+        case["requested_start_stage"] = plan["start_stage"]
+        case["effective_start_stage"] = effective_start
+        case["invalid_prerequisites"] = invalid
+        if invalid:
+            logger.warning(
+                "Case %s: requested Stage %s; recovering from Stage %s because "
+                "these prerequisites are invalid: %s",
+                case["case_id"], plan["start_stage"], effective_start,
+                ", ".join(invalid),
+            )
+    recovery_counts = {}
+    for case in case_inputs:
+        recovery_counts[case["effective_start_stage"]] = (
+            recovery_counts.get(case["effective_start_stage"], 0) + 1
+        )
+    logger.info(
+        "Per-case effective starts: %s",
+        ", ".join(
+            f"Stage {stage}={count}"
+            for stage, count in sorted(recovery_counts.items())
+        ),
+    )
+
+    if args.resume and plan["end_stage"] == 10 and not plan["force_stages"]:
         resumable = sum(
             RareMindHost.can_resume_from_stage8(case["output_dir"])
             for case in case_inputs
@@ -316,10 +426,18 @@ def main() -> int:
     vision_cache_by_case = {}
     if args.no_vision_prefetch:
         vision_mode = "inline"
-    if vision_mode == "preextract_unload":
+    if vision_mode == "preextract_unload" and any(
+        case["effective_start_stage"] <= 1 for case in case_inputs
+    ):
         prefetch_cases = []
         for case in case_inputs:
-            if args.resume and not args.control and RareMindHost.can_resume_from_stage8(case["output_dir"]):
+            if case["effective_start_stage"] > 1:
+                continue
+            if (
+                args.resume and plan["end_stage"] == 10
+                and not plan["force_stages"]
+                and RareMindHost.can_resume_from_stage8(case["output_dir"])
+            ):
                 continue
             if case.get("image_path") and case.get("vision_json_path"):
                 prefetch_cases.append((
@@ -347,11 +465,15 @@ def main() -> int:
         for case in case_inputs
         if case.get("stage1_json_path")
     }
-    if not args.no_stage1_prefetch:
+    if not args.no_stage1_prefetch and any(
+        case["effective_start_stage"] <= 1 for case in case_inputs
+    ):
         text_cases = [
             case for case in case_inputs
-            if case.get("note_path") and not (
-                args.resume and not args.control
+            if case["effective_start_stage"] <= 1
+            and case.get("note_path") and not (
+                args.resume and plan["end_stage"] == 10
+                and not plan["force_stages"]
                 and RareMindHost.can_resume_from_stage8(case["output_dir"])
             )
         ]
@@ -369,6 +491,7 @@ def main() -> int:
     summaries = []
     for case in tqdm(case_inputs, desc="Cases", unit="case"):
         cid = case["case_id"]
+        effective_start = case["effective_start_stage"]
         vcf_path = Path(case["vcf_path"]) if case.get("vcf_path") else None
         genomics_results_dir = args.genomics_results_dir or getattr(cfg.genomics, "results_dir", "")
         genomics_result_path = discover_genomics_result(
@@ -378,7 +501,7 @@ def main() -> int:
             results_dir=genomics_results_dir,
         ) if vcf_path else None
         if (
-            not args.control
+            effective_start <= 1
             and vcf_path
             and genomics_result_path is None
             and getattr(cfg.genomics, "trigger_if_missing", False)
@@ -393,7 +516,19 @@ def main() -> int:
                 genomics_results_dir,
             )
 
-        if args.resume and not args.control and host.can_resume_from_stage8(case["output_dir"]):
+        if effective_start == 9:
+            result = host.resume_patient_from_stage8(
+                case_id=cid,
+                note_path=case.get("note_path"),
+                output_dir=case["output_dir"],
+                force_stage9_10=(not args.resume) or bool(plan["force_stages"]),
+            )
+        elif (
+            args.resume and plan["end_stage"] == 10
+            and effective_start == 1
+            and not plan["force_stages"]
+            and host.can_resume_from_stage8(case["output_dir"])
+        ):
             result = host.resume_patient_from_stage8(
                 case_id=cid,
                 note_path=case.get("note_path"),
@@ -410,7 +545,10 @@ def main() -> int:
                 stage1_json_path=None if args.no_stage1_prefetch else stage1_cache_by_case.get(cid),
                 genomics_result_path=str(genomics_result_path) if genomics_result_path else None,
                 output_dir=case.get("output_dir"),
-                control=args.control,
+                control=plan["control"],
+                start_stage=effective_start,
+                end_stage=plan["end_stage"],
+                case_signal_only=bool(plan.get("case_signal_only", False)),
             )
         summaries.append(result)
 
@@ -420,16 +558,27 @@ def main() -> int:
     for s in summaries:
         top = s.get("top", [])
         next_steps = s.get("next_steps", [])
+        investigations = [
+            item for item in next_steps
+            if item.get("output_type", "investigation") == "investigation"
+        ]
+        referrals = [
+            item for item in next_steps
+            if item.get("output_type") in {"referral", "responsible_specialty"}
+        ]
         case_signal = s.get("case_signal", {}) or {}
         interpretation = case_signal.get("interpretation", {}) or {}
         common = {
             "case_id": s["case_id"],
             "pipeline_status": s.get("status", "complete"),
             "control_mode": bool(s.get("control_mode", False)),
-            "case_signal_class": case_signal.get("predicted_class"),
+            "case_signal_class": case_signal.get("case_signal_class") or case_signal.get("predicted_class"),
+            "case_signal_confidence": case_signal.get("confidence") or case_signal.get("classification_confidence"),
+            "case_signal_rankability": case_signal.get("diagnostic_rankability"),
+            "case_signal_testing_assessment": case_signal.get("testing_assessment"),
             "case_signal_category": case_signal.get("signal_category"),
-            "case_signal_score": case_signal.get("confidence_score"),
-            "case_signal_reason": interpretation.get("summary"),
+            "case_signal_review_required": case_signal.get("review_required"),
+            "case_signal_reason": case_signal.get("summary") or interpretation.get("summary"),
         }
         if top:
             rows.append({
@@ -439,17 +588,23 @@ def main() -> int:
                 "top1_stage3_rank": top[0].get("rank"),
                 "top1_audit": top[0].get("audit_plausibility"),
                 "top1_final_rank": top[0].get("final_rank"),
-                "top_next_step": next_steps[0].get("action") if next_steps else None,
+                "top_next_step": investigations[0].get("action") if investigations else None,
                 "top10_next_steps": " | ".join(
-                    str(item.get("action")) for item in next_steps if item.get("action")
+                    str(item.get("action")) for item in investigations if item.get("action")
+                ),
+                "top5_referrals": " | ".join(
+                    str(item.get("department")) for item in referrals if item.get("department")
                 ),
             })
         else:
             rows.append({
                 **common,
-                "top_next_step": next_steps[0].get("action") if next_steps else None,
+                "top_next_step": investigations[0].get("action") if investigations else None,
                 "top10_next_steps": " | ".join(
-                    str(item.get("action")) for item in next_steps if item.get("action")
+                    str(item.get("action")) for item in investigations if item.get("action")
+                ),
+                "top5_referrals": " | ".join(
+                    str(item.get("department")) for item in referrals if item.get("department")
                 ),
             })
     if rows:
@@ -460,7 +615,25 @@ def main() -> int:
         else:
             summary_name = "summary.tsv"
         summary_path = output_root / summary_name
-        pd.DataFrame(rows).to_csv(summary_path, sep="\t", index=False)
+        summary_frame = pd.DataFrame(rows)
+        if args.resume and skipped_complete_ids and summary_path.is_file():
+            try:
+                previous = pd.read_csv(summary_path, sep="\t", dtype={"case_id": str})
+                if "case_id" in previous.columns:
+                    previous = previous[
+                        ~previous["case_id"].astype(str).isin(
+                            summary_frame["case_id"].astype(str)
+                        )
+                    ]
+                    summary_frame = pd.concat(
+                        [previous, summary_frame], ignore_index=True, sort=False
+                    )
+            except (OSError, ValueError, pd.errors.ParserError):
+                logger.warning(
+                    "Existing summary could not be merged; writing results for "
+                    "the pending cases only"
+                )
+        summary_frame.to_csv(summary_path, sep="\t", index=False)
         logger.info(f"Summary → {summary_path}")
 
     logger.info("Pipeline done.")

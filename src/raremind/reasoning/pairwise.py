@@ -367,12 +367,21 @@ def resolve_pairwise_top_n(
     """
     base_n = int(_pairwise_cfg(cfg, "top_n", 30))
     max_n = int(_pairwise_cfg(cfg, "dynamic_max_top_n", 50))
-    if len(ranked_df) <= base_n:
-        return min(base_n, len(ranked_df))
+    # Group tables may contain more rows than their source subtype frontier
+    # because one subtype can map to multiple groups.  Window sizes always
+    # refer to the source subtype rank, never to the expanded group row count.
+    source_rank = None
+    if track == "group" and "best_member_rank" in ranked_df.columns:
+        source_rank = pd.to_numeric(ranked_df["best_member_rank"], errors="coerce")
+        available_n = int(source_rank.max()) if source_rank.notna().any() else 0
+    else:
+        available_n = len(ranked_df)
+    if available_n <= base_n:
+        return min(base_n, available_n)
     if not bool(_pairwise_cfg(cfg, "dynamic_top_n_enabled", False)):
         return min(base_n, len(ranked_df))
 
-    max_n = min(max(base_n, max_n), len(ranked_df))
+    max_n = min(max(base_n, max_n), available_n)
     patient_hpos = _patient_hpo_ids(patient_state)
     branch_conc = _branch_concentration(patient_hpos, hpo_ontology)
     sparse_threshold = int(_pairwise_cfg(cfg, "dynamic_sparse_hpo_threshold", 8))
@@ -381,16 +390,24 @@ def resolve_pairwise_top_n(
 
     score_col = "adjusted_score" if "adjusted_score" in ranked_df.columns else "total_score"
     score_ratio = 0.0
-    if score_col in ranked_df.columns and len(ranked_df) >= base_n:
+    if score_col in ranked_df.columns and available_n >= base_n:
         top_score = float(ranked_df.iloc[0].get(score_col, 0.0) or 0.0)
-        base_score = float(ranked_df.iloc[base_n - 1].get(score_col, 0.0) or 0.0)
+        if source_rank is not None:
+            base_rows = ranked_df[source_rank.notna() & source_rank.le(base_n)]
+            base_score = float(base_rows.iloc[-1].get(score_col, 0.0) or 0.0)
+        else:
+            base_score = float(ranked_df.iloc[base_n - 1].get(score_col, 0.0) or 0.0)
         if top_score > 0:
             score_ratio = base_score / top_score
 
     frontier_flags = frontier_flags or {}
     frontier_outside_base = False
     if frontier_flags and max_n > base_n and "disease_id" in ranked_df.columns:
-        tail_ids = set(str(x) for x in ranked_df.iloc[base_n:max_n]["disease_id"].tolist())
+        if source_rank is not None:
+            tail = ranked_df[source_rank.gt(base_n) & source_rank.le(max_n)]
+        else:
+            tail = ranked_df.iloc[base_n:max_n]
+        tail_ids = set(str(x) for x in tail["disease_id"].tolist())
         frontier_outside_base = any(str(did) in tail_ids for did in frontier_flags)
 
     reasons = []
@@ -443,7 +460,16 @@ def run_pairwise_batch(
         frontier_flags=frontier_flags,
         track=track,
     )
-    subset = ranked_df.head(top_n).reset_index(drop=True)
+    if track == "group" and "best_member_rank" in ranked_df.columns:
+        source_ranks = pd.to_numeric(ranked_df["best_member_rank"], errors="coerce")
+        subset = ranked_df[source_ranks.notna() & source_ranks.le(top_n)].copy()
+        subset = subset.drop_duplicates("disease_id", keep="first").reset_index(drop=True)
+        logger.info(
+            "Pairwise (group): source subtype cutoff Top-%d expanded to %d unique groups",
+            top_n, len(subset),
+        )
+    else:
+        subset = ranked_df.head(top_n).drop_duplicates("disease_id", keep="first").reset_index(drop=True)
 
     audit_by_id = {a["disease_id"]: a for a in audit_results}
 
@@ -479,6 +505,8 @@ def run_pairwise_batch(
             "prompt_type": ptype,
             "rank_a": int(row_a["rank"]) if "rank" in row_a else i + 1,
             "rank_b": int(row_b["rank"]) if "rank" in row_b else j + 1,
+            "source_subtype_cutoff": int(top_n),
+            "expanded_group_count": int(len(subset)) if track == "group" else None,
         })
     logger.info(f"Pairwise ({track}): {len(users)} filtered pairs before skipping")
 

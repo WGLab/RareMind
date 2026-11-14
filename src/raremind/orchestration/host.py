@@ -6,6 +6,7 @@ import logging, torch
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import numpy as np
 import pandas as pd
 
 from raremind.core.config import AttrDict, cfg_get, retrieval_initial_top_k
@@ -44,6 +45,11 @@ from raremind.normalize.disease_id_mapper import DiseaseIdMapper
 
 from raremind.kg.kg_loader import load_kg, load_hierarchy
 from raremind.kg.kg_precompute import precompute_kg_index, KGIndex
+from raremind.kg.grouping import (
+    attach_group_lists,
+    explode_group_memberships,
+    hierarchy_memberships,
+)
 from raremind.genomics.adapters import discover_genomics_result, load_genomics_results
 from raremind.pipeline.vision_prefetch import release_vision_client
 
@@ -63,14 +69,19 @@ from raremind.reasoning.rank_centrality import aggregate_rank
 from raremind.reasoning.reconciliation import reconcile
 from raremind.reasoning.final_fusion import apply_final_fusion
 from raremind.reasoning.scorecard import (
-    build_scorecard, build_group_scorecard, collapse_reconciled_groups,
+    build_group_scorecard, collapse_reconciled_groups,
     format_scorecard_text, build_rank_trajectory,
 )
-from raremind.reasoning.case_signal import build_case_signal_assessment
+from raremind.reasoning.case_signal import (
+    build_case_signal_assessment,
+    case_signal_gate_decision,
+)
 from raremind.reasoning.report_pdf import render_stage9_pdf
 from raremind.reasoning.next_steps import (
     build_next_step_recommendations,
     RECOMMENDATION_COLUMNS,
+    STAGE10_TABLE_COLUMNS,
+    stage10_output_table,
 )
 
 logger = setup_logger("raremind")
@@ -80,6 +91,50 @@ SOURCE_PRIORITY = {
     "text": 0,
     "free_hpo": 1,
     "vision": 2,
+}
+
+# Only disease-specific clinical signals can establish or order diagnostic candidates.
+# These fields represent phenotype, family, inheritance, genomic, literature,
+# or other disease-specific clinical support.
+CLINICAL_SIGNAL_COLUMNS = (
+    "raw_phenotype_score",
+    "raw_genotype_score",
+    "raw_inheritance_score",
+    "raw_family_evidence_score",
+    "raw_pedigree_mode_score",
+    "raw_cases_score",
+    "raw_specific_signal_score",
+    "raw_incongruity_match_score",
+    "raw_cooccurrence_pairs_score",
+    "raw_semantic_similarity_score",
+    "raw_phenotype_profile_score",
+    "raw_anchor_cluster_score",
+)
+
+CLINICAL_SCORE_COMPONENTS = (
+    ("phenotype", "phenotype_score"),
+    ("genotype", "genotype_score"),
+    ("family_evidence", "family_evidence_score"),
+    ("cases", "cases_score"),
+    ("specific_signal", "specific_signal_score"),
+    ("incongruity_match", "incongruity_match_score"),
+    ("cooccurrence_pairs", "cooccurrence_pairs_score"),
+    ("semantic_similarity", "semantic_similarity_score"),
+    ("phenotype_profile", "phenotype_profile_score"),
+    ("anchor_cluster", "anchor_cluster_score"),
+)
+
+DEFAULT_CLINICAL_SCORE_WEIGHTS = {
+    "phenotype": 2.0,
+    "genotype": 3.0,
+    "family_evidence": 1.0,
+    "cases": 1.0,
+    "specific_signal": 0.5,
+    "incongruity_match": 0.0,
+    "cooccurrence_pairs": 0.5,
+    "semantic_similarity": 1.0,
+    "phenotype_profile": 3.75,
+    "anchor_cluster": 0.5,
 }
 
 
@@ -94,6 +149,54 @@ class RareMindHost:
         "stage8_final_fusion.tsv",
     )
 
+    _CHECKPOINT_FILES = {
+        2: ("stage1_extraction.json",),
+        3: ("stage1_extraction.json", "stage2_patient_evidence.json"),
+        4: ("stage1_extraction.json", "stage2_patient_evidence.json", "stage3_composite_ranking.tsv"),
+        5: ("stage1_extraction.json", "stage2_patient_evidence.json", "stage3_composite_ranking.tsv"),
+        6: (
+            "stage1_extraction.json", "stage2_patient_evidence.json",
+            "stage3_composite_ranking.tsv", "stage5_audit_results.json",
+            "stage5_ranking_after_audit.tsv",
+        ),
+        7: (
+            "stage1_extraction.json", "stage2_patient_evidence.json",
+            "stage3_composite_ranking.tsv", "stage5_audit_results.json",
+            "stage5_ranking_after_audit.tsv", "stage6_pairwise_results_subtype.json",
+            "stage6_pairwise_results_group.json",
+        ),
+        8: (
+            "stage1_extraction.json", "stage2_patient_evidence.json",
+            "stage3_composite_ranking.tsv", "stage5_audit_results.json",
+            "stage5_ranking_after_audit.tsv", "stage6_pairwise_results_subtype.json",
+            "stage6_pairwise_results_group.json", "stage7_reranked_subtype.tsv",
+            "stage7_reranked_group.tsv",
+        ),
+        9: _STAGE8_RESUME_FILES,
+    }
+
+    _CHECKPOINT_PRODUCER = {
+        "stage1_extraction.json": 1,
+        "stage2_patient_evidence.json": 2,
+        "stage3_composite_ranking.tsv": 3,
+        "stage5_audit_results.json": 5,
+        "stage5_ranking_after_audit.tsv": 5,
+        "stage6_pairwise_results_subtype.json": 6,
+        "stage6_pairwise_results_group.json": 6,
+        "stage7_reranked_subtype.tsv": 7,
+        "stage7_reranked_group.tsv": 7,
+        "stage8_reconciled.json": 8,
+        "stage8_final_fusion.tsv": 8,
+    }
+
+    _TSV_REQUIRED_COLUMNS = {
+        "stage3_composite_ranking.tsv": {"disease_id", "disease_name", "total_score"},
+        "stage5_ranking_after_audit.tsv": {"disease_id", "disease_name"},
+        "stage7_reranked_subtype.tsv": {"disease_id", "disease_name"},
+        "stage7_reranked_group.tsv": {"disease_id", "disease_name"},
+        "stage8_final_fusion.tsv": {"disease_id", "disease_name"},
+    }
+
     def __init__(self, cfg: AttrDict):
         self.cfg = cfg
         self.kg: Dict[str, Dict[str, Any]] = {}
@@ -107,6 +210,7 @@ class RareMindHost:
         self.frontier: Optional[FrontierClient] = None
         self.disease_mapper: Optional[DiseaseIdMapper] = None
         self.hierarchy: Dict[str, Any] = {}
+        self.next_step_registry: Dict[str, List[Dict[str, Any]]] = {}
 
         self.prompt_dir = str(Path("configs/prompts"))
 
@@ -129,6 +233,31 @@ class RareMindHost:
         # KG
         self.kg = load_kg(self.cfg.paths.kg_path)
         self.hpo.compute_ic_from_kg(self.kg)
+
+        # Lightweight offline LLM normalization of RareGraph action sentences.
+        # Absence is non-fatal: Stage 10 records that it used lexical fallback.
+        next_cfg = cfg_get(self.cfg, "next_steps", {})
+        registry_path = str(cfg_get(next_cfg, "normalized_actions_path", "") or "").strip()
+        if registry_path:
+            path = Path(registry_path)
+            if path.is_file():
+                loaded = self._read_saved_json(path)
+                if isinstance(loaded, dict) and isinstance(loaded.get("diseases"), dict):
+                    loaded = loaded["diseases"]
+                if isinstance(loaded, dict):
+                    self.next_step_registry = {
+                        str(key): value for key, value in loaded.items()
+                        if isinstance(value, list)
+                    }
+                    logger.info(
+                        "Loaded normalized RareGraph actions for %d diseases from %s",
+                        len(self.next_step_registry), path,
+                    )
+            else:
+                logger.warning(
+                    "Normalized RareGraph action registry not found at %s; "
+                    "Stage 10 will use lexical fallback", path,
+                )
 
         # Precompute indexes
         self.kg_index = precompute_kg_index(self.kg, self.hpo)
@@ -193,9 +322,9 @@ class RareMindHost:
     def _apply_hierarchy_groups(self) -> None:
         """Apply hierarchy.json group assignments to the KG index.
 
-        The hierarchy file is keyed by disease MONDO ID and stores the selected
-        meaningful group/ancestor. Diseases missing from the file become
-        singleton groups.
+        The hierarchy file is keyed by disease MONDO ID and stores one or more
+        aligned group_ids/group_names. Diseases missing from the file become
+        singleton groups. Legacy singular records remain readable.
         """
         if not self.kg_index:
             return
@@ -204,64 +333,323 @@ class RareMindHost:
         assigned = 0
         for did, disease_name in list(self.kg_index.disease_name.items()):
             record = hierarchy.get(did, {}) if isinstance(hierarchy, dict) else {}
-            if isinstance(record, dict):
-                group_id = str(record.get("group_id") or did).strip() or did
-                group_name = str(record.get("group_name") or record.get("name") or "").strip()
-            else:
-                group_id = did
-                group_name = ""
-
-            if not group_name:
-                group_name = self.kg_index.disease_name.get(
-                    group_id,
-                    disease_name if group_id == did else group_id,
-                )
-
-            self.kg_index.disease_group[did] = group_id
-            self.kg_index.disease_name.setdefault(group_id, group_name)
+            memberships = hierarchy_memberships(did, disease_name, record)
+            group_ids = [gid for gid, _ in memberships]
+            group_names = [name for _, name in memberships]
+            self.kg_index.disease_groups[did] = group_ids
+            self.kg_index.disease_group_names[did] = group_names
+            self.kg_index.disease_group[did] = group_ids[0] if len(group_ids) == 1 else ""
+            for group_id, group_name in memberships:
+                # hierarchy.json supplies the positionally aligned canonical
+                # display label for each group membership.
+                self.kg_index.disease_name[group_id] = group_name
             assigned += 1
 
         logger.info(f"Applied MONDO hierarchy groups for {assigned} diseases")
 
     def _ensure_group_columns(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Ensure ranking outputs expose group_id and group_name columns."""
+        """Attach plural memberships while preserving one row per subtype."""
         if df is None or not isinstance(df, pd.DataFrame) or df.empty or "disease_id" not in df.columns:
             return df
         if not self.kg_index:
             return df
 
-        out = df.copy()
-        if "group_id" not in out.columns:
-            out["group_id"] = ""
-        if "group_name" not in out.columns:
-            out["group_name"] = ""
+        return attach_group_lists(df, self.kg_index)
 
-        legacy_group = out["mondo_group_id"] if "mondo_group_id" in out.columns else pd.Series([""] * len(out), index=out.index)
+    def _stage3_diagnostic_gate(
+        self,
+        candidate_pool: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, Dict[str, Any]]:
+        """Return clinically eligible candidates and a deterministic gate audit.
 
-        def _clean(value: Any) -> str:
-            text = str(value or "").strip()
-            return "" if text.lower() in {"nan", "none"} else text
+        Demographics and other nonspecific score components cannot establish
+        candidacy or influence diagnostic ordering. Flat clinically eligible
+        score vectors are also non-rankable because their saved order is only
+        a tie-breaking artifact.
+        """
+        pool = candidate_pool.copy()
+        gate_cfg = cfg_get(self.cfg, "clinical_gate", {})
+        tolerance = float(cfg_get(gate_cfg, "score_tolerance", 1e-12))
+        if pool.empty or "total_score" not in pool.columns:
+            gate = {
+                "status": "stop",
+                "predicted_class": "not_a_genetic_diagnostic_case",
+                "reason_code": "no_stage3_candidates",
+                "explanation": "Stage 3 produced no disease candidates.",
+                "candidate_count": int(len(pool)),
+                "clinically_supported_candidate_count": 0,
+            }
+            return pool.head(0).copy(), gate
 
-        def _group_id(row: pd.Series) -> str:
-            did = _clean(row.get("disease_id", ""))
-            existing = _clean(row.get("group_id", ""))
-            legacy = _clean(legacy_group.loc[row.name])
-            return existing or legacy or self.kg_index.disease_group.get(did, "") or did
+        pool["pre_gate_total_score"] = pd.to_numeric(
+            pool["total_score"], errors="coerce"
+        ).fillna(0.0)
+        weights = cfg_get(cfg_get(self.cfg, "scoring", {}), "weights", {})
+        diagnostic_score = pd.Series(0.0, index=pool.index, dtype=float)
+        used_score_components = []
+        for weight_name, column in CLINICAL_SCORE_COMPONENTS:
+            if column not in pool.columns:
+                continue
+            default_weight = DEFAULT_CLINICAL_SCORE_WEIGHTS.get(weight_name, 0.0)
+            weight = float(cfg_get(weights, weight_name, default_weight))
+            if weight_name == "family_evidence" and weight == 0.0:
+                weight = float(cfg_get(weights, "inheritance", 0.0))
+            diagnostic_score = diagnostic_score + weight * pd.to_numeric(
+                pool[column], errors="coerce"
+            ).fillna(0.0)
+            if weight != 0.0:
+                used_score_components.append({"column": column, "weight": weight})
+        pool["diagnostic_score"] = diagnostic_score
+        pool["removed_nonspecific_score"] = (
+            pool["pre_gate_total_score"] - pool["diagnostic_score"]
+        )
+        # Every downstream stage reads total_score. Replace it with the
+        # clinically admissible score so demographics cannot influence audit,
+        # pairwise priors, reconciliation, fusion, or tie-breaking.
+        pool["total_score"] = pool["diagnostic_score"]
+        total = pool["diagnostic_score"]
+        pre_gate_positive_mask = pool["pre_gate_total_score"].gt(tolerance)
+        available = [column for column in CLINICAL_SIGNAL_COLUMNS if column in pool.columns]
+        if available:
+            matrix = pool[available].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+            clinical_mask = matrix.gt(tolerance).any(axis=1)
+        else:
+            matrix = pd.DataFrame(index=pool.index)
+            clinical_mask = pd.Series(False, index=pool.index)
+        positive_mask = total.gt(tolerance)
+        eligible_mask = positive_mask & clinical_mask
+        eligible = pool.loc[eligible_mask].copy()
+        eligible = eligible.sort_values(
+            ["total_score", "disease_id"], ascending=[False, True], kind="stable"
+        ).reset_index(drop=True)
+        eligible["rank"] = np.arange(1, len(eligible) + 1, dtype=int)
 
-        out["group_id"] = out.apply(_group_id, axis=1)
+        supported_scores = pd.to_numeric(
+            eligible.get("total_score", pd.Series(dtype=float)), errors="coerce"
+        ).dropna()
+        flat = bool(
+            len(supported_scores) > 1
+            and float(supported_scores.max() - supported_scores.min()) <= tolerance
+        )
+        sources = sorted(
+            column for column in available
+            if not matrix.empty and matrix[column].gt(tolerance).any()
+        )
+        gate = {
+            "status": "pass",
+            "predicted_class": "genetic_diagnostic_case",
+            "reason_code": "positive_non_demographic_clinical_signal",
+            "explanation": (
+                "At least one disease candidate has positive phenotype, family, "
+                "inheritance, genomic, vision-derived phenotype, or other "
+                "disease-specific clinical support."
+            ),
+            "candidate_count": int(len(pool)),
+            "positive_total_score_count": int(positive_mask.sum()),
+            "positive_pre_gate_total_score_count": int(pre_gate_positive_mask.sum()),
+            "clinically_supported_candidate_count": int(eligible_mask.sum()),
+            "demographics_only_or_nonspecific_count": int((positive_mask & ~clinical_mask).sum()),
+            "nonpositive_score_count": int((~positive_mask).sum()),
+            "clinical_signal_columns_present": available,
+            "clinical_signal_sources_positive": sources,
+            "diagnostic_score_components": used_score_components,
+            "eligible_score_min": float(supported_scores.min()) if len(supported_scores) else None,
+            "eligible_score_max": float(supported_scores.max()) if len(supported_scores) else None,
+            "eligible_score_range": (
+                float(supported_scores.max() - supported_scores.min())
+                if len(supported_scores) else None
+            ),
+            "flat_score_tolerance": tolerance,
+        }
+        if eligible.empty:
+            gate.update({
+                "status": "stop",
+                "predicted_class": "not_a_genetic_diagnostic_case",
+                "reason_code": (
+                    "no_positive_composite_score"
+                    if not pre_gate_positive_mask.any()
+                    else "demographics_only_or_nonspecific_signal"
+                ),
+                "explanation": (
+                    "No candidate has positive disease-specific clinical support; "
+                    "demographics or nonspecific components alone are insufficient."
+                ),
+            })
+        elif flat:
+            gate.update({
+                "status": "stop",
+                "predicted_class": "not_a_genetic_diagnostic_case",
+                "reason_code": "flat_clinically_supported_scores",
+                "explanation": (
+                    "All clinically supported candidates have the same composite "
+                    "score, so their order is not a meaningful diagnostic ranking."
+                ),
+            })
+            eligible = eligible.head(0).copy()
+        return eligible, gate
 
-        def _group_name(row: pd.Series) -> str:
-            existing = _clean(row.get("group_name", ""))
-            if existing:
-                return existing
-            gid = _clean(row.get("group_id", ""))
-            did = _clean(row.get("disease_id", ""))
-            if gid == did:
-                return _clean(row.get("disease_name", "")) or self.kg_index.disease_name.get(did, did)
-            return self.kg_index.disease_name.get(gid, gid)
+    def _write_terminal_no_signal_outputs(
+        self,
+        *,
+        state: PatientCaseState,
+        out_dir: Path,
+        ranked_df: pd.DataFrame,
+        gate: Dict[str, Any],
+        terminal_kind: str = "diagnostic_gate",
+    ) -> Dict[str, Any]:
+        """Persist a complete, non-reranked terminal result for an enabled gate."""
+        case_id = state.case_id
+        case_signal_gate = terminal_kind == "case_signal_gate"
+        terminal_status = (
+            "terminal_case_signal_gate" if case_signal_gate
+            else "terminal_no_diagnostic_signal"
+        )
+        marker_name = (
+            "terminal_case_signal_gate.json" if case_signal_gate
+            else "terminal_no_diagnostic_signal.json"
+        )
+        terminal = {
+            "case_id": case_id,
+            "status": terminal_status,
+            "predicted_class": (
+                state.case_signal.get("case_signal_class")
+                if case_signal_gate else "not_a_genetic_diagnostic_case"
+            ),
+            "reason_code": gate.get("reason_code", "insufficient_diagnostic_signal"),
+            "explanation": gate.get("explanation", "Insufficient diagnostic signal."),
+            "interpretation_limit": (
+                "This classifies the available input, not the patient's true genetic status."
+            ),
+            "diagnostic_gate": gate if not case_signal_gate else None,
+            "case_signal_gate": gate if case_signal_gate else None,
+            "case_signal": state.case_signal,
+            "stopped_before_stage": 4,
+            "skipped_stages": [4, 5, 6, 7, 8],
+        }
+        write_json(terminal, out_dir / marker_name)
+        write_json({"status": "skipped_by_case_signal_gate" if case_signal_gate else "skipped_by_diagnostic_gate", "underranked": [], "overranked": []}, out_dir / "stage4_frontier_output.json")
+        write_json([], out_dir / "stage5_audit_results.json")
+        write_json([], out_dir / "stage6_pairwise_results_subtype.json")
+        write_json([], out_dir / "stage6_pairwise_results_group.json")
 
-        out["group_name"] = out.apply(_group_name, axis=1)
-        return out
+        empty = ranked_df.head(0).copy()
+        for column, dtype in (
+            ("audit_plausibility", "object"), ("audit_multiplier", "float64"),
+            ("adjusted_score", "float64"), ("adjusted_rank", "int64"),
+            ("reranked_score_subtype", "float64"), ("reranked_rank_subtype", "int64"),
+            ("reconciled_score", "float64"), ("reconciled_rank", "int64"),
+            ("final_score", "float64"), ("final_rank", "int64"),
+        ):
+            if column not in empty:
+                empty[column] = pd.Series(dtype=dtype)
+        empty.to_csv(out_dir / "stage5_ranking_after_audit.tsv", sep="\t", index=False)
+        empty.to_csv(out_dir / "stage7_reranked_subtype.tsv", sep="\t", index=False)
+        empty.to_csv(out_dir / "stage8_reconciled_ranking.tsv", sep="\t", index=False)
+        empty.to_csv(out_dir / "stage8_final_fusion.tsv", sep="\t", index=False)
+        empty.to_csv(out_dir / "rank_trajectory.tsv", sep="\t", index=False)
+        empty_group = self._aggregate_to_group(empty)
+        empty_group.to_csv(out_dir / "stage7_reranked_group.tsv", sep="\t", index=False)
+        empty_group.to_csv(out_dir / "stage8_final_group_ranking.tsv", sep="\t", index=False)
+        empty_group.to_csv(out_dir / "stage9a_group_ranking.tsv", sep="\t", index=False)
+        write_json({
+            "status": terminal_status,
+            "top_subtype": None,
+            "top_group": None,
+            "final_top_subtype": None,
+            "final_ranking": {"enabled": False, "method": terminal_kind, "top_subtype": None},
+            "method": terminal_kind,
+        }, out_dir / "stage8_reconciled.json")
+        report = {
+            **terminal,
+            "report_level": "case",
+            "top_candidates": [],
+            "synthesis_report": (
+                f"Downstream diagnostic reranking was not run. {terminal['explanation']} "
+                + (
+                    "Stage 3.5 gating was explicitly enabled; the assessment remains a note-snapshot triage label, not a diagnosis."
+                    if case_signal_gate else
+                    "Demographics alone were not accepted as disease-specific evidence."
+                )
+            ),
+        }
+        write_json(report, out_dir / "stage9_reasoning_report.json")
+        (out_dir / "stage9_reasoning_report.txt").write_text(
+            report["synthesis_report"] + "\n", encoding="utf-8"
+        )
+        (out_dir / "stage9_reasoning_report.pdf").unlink(missing_ok=True)
+        for stale_name in (
+            "stage9a_group_reasoning_report.json", "stage9a_group_reasoning_report.txt",
+            "stage9a_group_reasoning_report.pdf", "stage9b_subtype_reasoning_report.json",
+            "stage9b_subtype_reasoning_report.txt", "stage9b_subtype_reasoning_report.pdf",
+            "stage10_next_steps.json", "stage10_next_steps.txt",
+            "stage10_next_step_evidence.tsv",
+        ):
+            (out_dir / stale_name).unlink(missing_ok=True)
+        stage10_output_table(
+            pd.DataFrame(columns=RECOMMENDATION_COLUMNS),
+            case_id=case_id,
+            status="stopped_by_case_signal_gate" if case_signal_gate else "not_a_genetic_diagnostic_case",
+        ).to_csv(out_dir / "stage10_next_steps.tsv", sep="\t", index=False)
+        return {
+            "case_id": case_id,
+            "status": terminal_status,
+            "top": [],
+            "output_dir": str(out_dir),
+            "reconciled": {},
+            "case_signal": state.case_signal,
+            "next_steps": [],
+            "diagnostic_gate": gate if not case_signal_gate else None,
+            "case_signal_gate": gate if case_signal_gate else None,
+        }
+
+    def _stage3_group_diagnostic_gate(
+        self,
+        ranked_df: pd.DataFrame,
+        gate: Dict[str, Any],
+    ) -> tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
+        """Reject a flat group-level projection as non-rankable.
+
+        The publication endpoint is an exact disease-group rank. Subtype
+        scores can vary while every group's best supported subtype has the
+        same score; assigning sequential group ranks in that case would still
+        be an arbitrary tie break.
+        """
+        group_df = self._aggregate_to_group(ranked_df)
+        score_column = (
+            "diagnostic_score" if "diagnostic_score" in group_df.columns
+            else "total_score"
+        )
+        scores = (
+            pd.to_numeric(group_df[score_column], errors="coerce").dropna()
+            if score_column in group_df.columns else pd.Series(dtype=float)
+        )
+        tolerance = float(cfg_get(cfg_get(self.cfg, "clinical_gate", {}), "score_tolerance", 1e-12))
+        score_range = float(scores.max() - scores.min()) if len(scores) else None
+        gate = dict(gate)
+        gate.update({
+            "clinically_supported_group_count": int(len(group_df)),
+            "eligible_group_score_min": float(scores.min()) if len(scores) else None,
+            "eligible_group_score_max": float(scores.max()) if len(scores) else None,
+            "eligible_group_score_range": score_range,
+        })
+        if (
+            gate.get("status") == "pass"
+            and len(scores) > 1
+            and score_range is not None
+            and score_range <= tolerance
+        ):
+            gate.update({
+                "status": "stop",
+                "predicted_class": "not_a_genetic_diagnostic_case",
+                "reason_code": "flat_clinically_supported_group_scores",
+                "explanation": (
+                    "All clinically supported disease groups have the same "
+                    "diagnostic score, so sequential group order is arbitrary."
+                ),
+            })
+            ranked_df = ranked_df.head(0).copy()
+            group_df = self._aggregate_to_group(ranked_df)
+        return ranked_df, group_df, gate
 
     def _ensure_vision_llm(self) -> None:
         if self.vision_llm is None:
@@ -358,6 +746,158 @@ class RareMindHost:
     # ---------------------------------------------------------------
     # Per-patient pipeline
     # ---------------------------------------------------------------
+    @classmethod
+    def checkpoint_file_is_valid(cls, path: str | Path) -> bool:
+        """Return whether a saved prerequisite is readable and structurally usable."""
+        path = Path(path)
+        try:
+            if not path.is_file() or path.stat().st_size == 0:
+                return False
+            if path.suffix.lower() == ".json":
+                with path.open(encoding="utf-8-sig") as handle:
+                    payload = json.load(handle)
+                return isinstance(payload, (dict, list))
+            if path.suffix.lower() == ".tsv":
+                frame = pd.read_csv(path, sep="\t", nrows=5)
+                required = cls._TSV_REQUIRED_COLUMNS.get(path.name, set())
+                return required.issubset(frame.columns) and (bool(len(frame)) or bool(required))
+        except (
+            OSError, ValueError, TypeError, UnicodeError,
+            json.JSONDecodeError, pd.errors.ParserError,
+        ):
+            return False
+        return True
+
+    @classmethod
+    def missing_checkpoint_files(
+        cls, output_dir: str | Path, start_stage: int,
+    ) -> List[str]:
+        """Return artifacts required to begin at ``start_stage``.
+
+        Stage 4 is intentionally represented by the Stage 3 checkpoint because
+        the frontier consultation can be disabled and therefore may not produce
+        a Stage 4 file. Missing optional Stage 3.5/4 files are reconstructed as
+        empty or recomputed where appropriate.
+        """
+        folder = Path(output_dir)
+        required = cls._CHECKPOINT_FILES.get(int(start_stage), ())
+        return [
+            name for name in required
+            if not cls.checkpoint_file_is_valid(folder / name)
+        ]
+
+    @classmethod
+    def recover_start_stage(
+        cls, output_dir: str | Path, requested_start_stage: int,
+    ) -> tuple[int, List[str]]:
+        """Move a requested start backward only as far as invalid prerequisites.
+
+        The requested stage remains unchanged when every prerequisite checkpoint
+        is valid.  If one or more prerequisites are missing, empty, corrupt, or
+        structurally incomplete, the earliest producer among those artifacts is
+        returned so that it and all dependent downstream stages are rebuilt.
+        """
+        requested = int(requested_start_stage)
+        missing = cls.missing_checkpoint_files(output_dir, requested)
+        if not missing:
+            return requested, []
+        producers = [cls._CHECKPOINT_PRODUCER[name] for name in missing]
+        return min([requested, *producers]), missing
+
+    @classmethod
+    def can_start_at_stage(cls, output_dir: str | Path, start_stage: int) -> bool:
+        return not cls.missing_checkpoint_files(output_dir, start_stage)
+
+    @staticmethod
+    def _frontier_flags_from_output(out: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        flags: Dict[str, Dict[str, Any]] = {}
+        for label, flag_type, category in (
+            ("underranked", "underranked", "strong"),
+            ("overranked", "overranked", "weak"),
+        ):
+            for item in (out or {}).get(label, []):
+                if item.get("matched") and item.get("disease_id"):
+                    flags[str(item["disease_id"])] = {
+                        "flag_type": flag_type,
+                        "category": category,
+                        "lens": item.get("lens", ""),
+                        "reasoning": item.get("reasoning", ""),
+                    }
+        return flags
+
+    def _restore_patient_evidence_state(
+        self,
+        *,
+        state: PatientCaseState,
+        out_dir: Path,
+        note_path: Optional[str],
+        include_stage2: bool,
+    ) -> None:
+        """Restore Stage 1 and optionally Stage 2 into a live patient state."""
+        s1 = self._read_saved_json(out_dir / "stage1_extraction.json")
+        note_text = ""
+        if note_path and Path(note_path).is_file():
+            note_text = Path(note_path).read_text(encoding="utf-8")
+        state.note_text = note_text or str(s1.get("note_text", ""))
+        state.phenotype_mentions_text = s1.get("text_phenotypes", []) or []
+        state.phenotype_mentions_vision = s1.get("vision_phenotypes", []) or []
+        state.phenotype_mentions_free_hpo = s1.get("free_hpo_mentions", []) or []
+        state.demographics = s1.get("demographics", {}) or {}
+        state.family_history = sanitize_family_history(
+            s1.get("family_history", []), note=state.note_text,
+        )
+        state.testing = s1.get("testing", []) or []
+        state.gene_mentions = s1.get("gene_mentions", []) or []
+        state.extraction_diagnostics = s1.get("extraction_diagnostics", {}) or {}
+        state.family_history_sanitization = s1.get("family_history_sanitization", {}) or {}
+        state.extracted_entities = s1.get("extracted_entities", []) or []
+        state.vcf_summary = s1.get("vcf_summary", []) or []
+        if not include_stage2:
+            return
+
+        s2 = self._read_saved_json(out_dir / "stage2_patient_evidence.json")
+        state.demographics = s2.get("demographics", state.demographics) or {}
+        state.family_history = sanitize_family_history(
+            s2.get("family_history", state.family_history), note=state.note_text,
+        )
+        genes = s2.get("gene_evidence", {}) or {}
+        state.gene_mentions = genes.get("gene_mentions", state.gene_mentions) or []
+        state.vcf_summary = genes.get("vcf_summary", state.vcf_summary) or []
+        phenotypes = list(s2.get("phenotypes", []))
+        existing = {
+            (p.get("hpo_id"), p.get("attribution"), p.get("present", True))
+            for p in phenotypes if isinstance(p, dict)
+        }
+        for negated in s2.get("negated", []):
+            item = {**negated, "present": False}
+            key = (item.get("hpo_id"), item.get("attribution"), False)
+            if key not in existing:
+                phenotypes.append(item)
+        state.normalized_hpo = [
+            NormalizedPhenotype(**item) for item in phenotypes if isinstance(item, dict)
+        ]
+        state.inheritance_prior = s2.get("inheritance_prior", {}) or infer_inheritance_prior(
+            state.family_history
+        )
+        state.temporal_view = TemporalView(**(s2.get("temporal_view", {}) or {}))
+        state.incongruity = IncongruityInfo(**(s2.get("incongruity", {}) or {}))
+
+    @staticmethod
+    def _partial_result(
+        *, case_id: str, out_dir: Path, completed_stage: int | float,
+        top: List[Dict[str, Any]], case_signal: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
+        return {
+            "case_id": case_id,
+            "status": f"complete_through_stage{completed_stage}",
+            "completed_through_stage": completed_stage,
+            "top": top,
+            "output_dir": str(out_dir),
+            "reconciled": {},
+            "case_signal": case_signal or {},
+            "next_steps": [],
+        }
+
     def run_patient(
         self,
         case_id: str,
@@ -370,10 +910,55 @@ class RareMindHost:
         genomics_result_path: Optional[str] = None,
         output_dir: Optional[str] = None,
         control: bool = False,
+        start_stage: int = 1,
+        end_stage: int = 10,
+        case_signal_only: bool = False,
     ) -> Dict[str, Any]:
-        """Run RareMind, optionally stopping after the Stage 3.5 case signal."""
+        """Run a validated contiguous portion of RareMind.
+
+        ``start_stage`` is the preferred starting point.  Invalid prerequisite
+        checkpoints automatically move the effective start backward to their
+        earliest producer; valid earlier checkpoints remain untouched.
+        ``case_signal_only`` stops immediately after Stage 3.5.
+        """
         out_dir = ensure_dir(output_dir or f"outputs/{case_id}")
         logger.info(f"=== Running case {case_id} ===")
+
+        start_stage = int(start_stage)
+        end_stage = int(end_stage)
+        if control:
+            start_stage, end_stage = 1, 3
+            case_signal_only = False
+        if start_stage < 1 or start_stage > 9:
+            raise ValueError("start_stage must be between 1 and 9")
+        if end_stage not in {2, 3, 8, 10}:
+            raise ValueError("end_stage must be one of 2, 3, 8, or 10")
+        if start_stage > end_stage and not (case_signal_only and start_stage == 4):
+            raise ValueError(f"start_stage {start_stage} is after end_stage {end_stage}")
+        requested_start = start_stage
+        start_stage, invalid_prerequisites = self.recover_start_stage(
+            out_dir, requested_start
+        )
+        if invalid_prerequisites:
+            logger.warning(
+                "Case %s requested Stage %s but invalid prerequisites require "
+                "recovery from Stage %s: %s",
+                case_id, requested_start, start_stage,
+                ", ".join(invalid_prerequisites),
+            )
+        if start_stage == 9:
+            return self.resume_patient_from_stage8(
+                case_id=case_id,
+                output_dir=str(out_dir),
+                note_path=note_path,
+                force_stage9_10=True,
+            )
+        logger.info(
+            "Execution plan for %s: requested Stage %s, effective Stage %s, "
+            "endpoint %s%s",
+            case_id, requested_start, start_stage, end_stage,
+            " (Stage 3.5 only)" if case_signal_only else "",
+        )
 
         state = PatientCaseState(
             case_id=case_id,
@@ -384,42 +969,146 @@ class RareMindHost:
         )
 
         # =================== STAGE 1 ===================
-        logger.info("--- Stage 1: Multi-modal extraction ---")
-        stage1_out = self._stage1_extraction(
-            state,
-            note_path,
-            image_path,
-            free_hpo_path,
-            vision_json_path=vision_json_path,
-            stage1_json_path=stage1_json_path,
-            genomics_result_path=genomics_result_path,
-        )
-        write_json(stage1_out, out_dir / "stage1_extraction.json")
+        if start_stage <= 1:
+            logger.info("--- Stage 1: Multi-modal extraction ---")
+            stage1_out = self._stage1_extraction(
+                state,
+                note_path,
+                image_path,
+                free_hpo_path,
+                vision_json_path=vision_json_path,
+                stage1_json_path=stage1_json_path,
+                genomics_result_path=genomics_result_path,
+            )
+            write_json(stage1_out, out_dir / "stage1_extraction.json")
+        else:
+            logger.info("--- Stage 1: Restoring saved extraction ---")
+            self._restore_patient_evidence_state(
+                state=state, out_dir=out_dir, note_path=note_path,
+                include_stage2=start_stage > 2,
+            )
 
         # =================== STAGE 2 ===================
-        logger.info("--- Stage 2: Normalization + post-processing ---")
-        self._stage2_normalization(state)
-        self._save_patient_evidence(state, out_dir)
+        if start_stage <= 2:
+            logger.info("--- Stage 2: Normalization + post-processing ---")
+            self._stage2_normalization(state)
+            self._save_patient_evidence(state, out_dir)
+        else:
+            logger.info("--- Stage 2: Reusing saved normalized evidence ---")
+        if end_stage == 2:
+            return self._partial_result(
+                case_id=case_id, out_dir=out_dir, completed_stage=2, top=[],
+            )
 
         # =================== STAGE 3 ===================
-        logger.info("--- Stage 3: Candidate retrieval + composite scoring ---")
-        ranked_df, cooccurrence_candidates = self._stage3_retrieval_scoring(state)
-        ranked_df = self._ensure_group_columns(ranked_df)
-        state.ranked = ranked_df
-        ranked_df.to_csv(out_dir / "stage3_composite_ranking.tsv", sep="\t", index=False)
+        if start_stage <= 3:
+            logger.info("--- Stage 3: Candidate retrieval + composite scoring ---")
+            candidate_pool_df, cooccurrence_candidates = self._stage3_retrieval_scoring(state)
+            candidate_pool_df = self._ensure_group_columns(candidate_pool_df)
+            candidate_pool_df.to_csv(
+                out_dir / "stage3_candidate_pool.tsv", sep="\t", index=False
+            )
+            ranked_df, diagnostic_gate = self._stage3_diagnostic_gate(candidate_pool_df)
+            ranked_df = self._ensure_group_columns(ranked_df)
+            ranked_df, original_group_df, diagnostic_gate = self._stage3_group_diagnostic_gate(
+                ranked_df, diagnostic_gate
+            )
+            state.ranked = ranked_df
+            ranked_df.to_csv(out_dir / "stage3_composite_ranking.tsv", sep="\t", index=False)
+            original_group_df.to_csv(
+                out_dir / "stage3_group_ranking.tsv", sep="\t", index=False
+            )
+            write_json(diagnostic_gate, out_dir / "stage3_diagnostic_gate.json")
+        else:
+            logger.info("--- Stage 3: Reusing saved original ranking ---")
+            candidate_pool_path = out_dir / "stage3_candidate_pool.tsv"
+            source_path = (
+                candidate_pool_path
+                if candidate_pool_path.is_file()
+                else out_dir / "stage3_composite_ranking.tsv"
+            )
+            candidate_pool_df = pd.read_csv(source_path, sep="\t")
+            candidate_pool_df = self._ensure_group_columns(candidate_pool_df)
+            if not candidate_pool_path.is_file():
+                candidate_pool_df.to_csv(candidate_pool_path, sep="\t", index=False)
+            ranked_df, diagnostic_gate = self._stage3_diagnostic_gate(candidate_pool_df)
+            ranked_df = self._ensure_group_columns(ranked_df)
+            ranked_df, original_group_df, diagnostic_gate = self._stage3_group_diagnostic_gate(
+                ranked_df, diagnostic_gate
+            )
+            state.ranked = ranked_df
+            ranked_df.to_csv(
+                out_dir / "stage3_composite_ranking.tsv", sep="\t", index=False
+            )
+            original_group_df.to_csv(
+                out_dir / "stage3_group_ranking.tsv", sep="\t", index=False
+            )
+            write_json(diagnostic_gate, out_dir / "stage3_diagnostic_gate.json")
+            cooccurrence_candidates = []
+
+        if diagnostic_gate.get("status") == "pass":
+            # A previous run of this folder may have terminated under an older
+            # gate definition. Do not let that stale marker suppress the newly
+            # eligible downstream run or its completion checks.
+            (out_dir / "terminal_no_diagnostic_signal.json").unlink(missing_ok=True)
 
         # =================== STAGE 3.5 ===================
-        logger.info("--- Stage 3.5: Non-gating case-signal assessment ---")
+        logger.info("--- Stage 3.5: Case-signal assessment (non-gating by default) ---")
         case_signal_cfg = cfg_get(self.cfg, "case_signal", {})
-        if bool(cfg_get(case_signal_cfg, "enabled", True)) or control:
+        case_signal_path = out_dir / "stage3_5_case_signal.json"
+        expected_case_signal_version = str(cfg_get(
+            case_signal_cfg,
+            "method_version",
+            "raremind-case-signal-v4.0-guideline-grounded-triage",
+        ))
+        reuse_case_signal = False
+        if start_stage > 3 and case_signal_path.is_file() and not case_signal_only:
+            saved_case_signal = self._read_saved_json(case_signal_path)
+            saved_version = str((saved_case_signal.get("method") or {}).get("version") or "")
+            reuse_case_signal = bool(
+                saved_version == expected_case_signal_version
+                and "case_signal_class" in saved_case_signal
+                and "diagnostic_rankability" in saved_case_signal
+            )
+            if reuse_case_signal:
+                state.case_signal = saved_case_signal
+            else:
+                logger.info(
+                    "Recomputing stale Stage 3.5 assessment (%s -> %s)",
+                    saved_version or "unversioned",
+                    expected_case_signal_version,
+                )
+        if (
+            not reuse_case_signal
+            and (
+                bool(cfg_get(case_signal_cfg, "enabled", True))
+                or bool(cfg_get(cfg_get(case_signal_cfg, "gating", {}), "enabled", False))
+                or control or case_signal_only
+            )
+        ):
             state.case_signal = build_case_signal_assessment(
                 patient_state=state,
-                ranked_df=ranked_df,
+                ranked_df=candidate_pool_df,
                 hpo=self.hpo,
                 config=case_signal_cfg,
                 llm=self.text_llm,
+                diagnostic_gate=diagnostic_gate,
             )
-            write_json(state.case_signal, out_dir / "stage3_5_case_signal.json")
+            write_json(state.case_signal, case_signal_path)
+
+        case_signal_gate = case_signal_gate_decision(state.case_signal, case_signal_cfg)
+        write_json(case_signal_gate, out_dir / "stage3_5_gate.json")
+
+        if case_signal_only:
+            logger.info(
+                "=== Case %s done after requested Stage 3.5-only assessment ===",
+                case_id,
+            )
+            return self._partial_result(
+                case_id=case_id, out_dir=out_dir, completed_stage=3.5,
+                top=ranked_df.head(5).to_dict("records"),
+                case_signal=state.case_signal,
+            )
 
         if control:
             control_summary = {
@@ -445,90 +1134,212 @@ class RareMindHost:
                 "case_signal": state.case_signal,
                 "next_steps": [],
             }
+        if case_signal_gate["triggered"]:
+            logger.info(
+                "=== Case %s stopped before Stage 4 by optional Stage-3.5 gate: %s ===",
+                case_id, ", ".join(case_signal_gate["trigger_reasons"]),
+            )
+            (out_dir / "terminal_no_diagnostic_signal.json").unlink(missing_ok=True)
+            return self._write_terminal_no_signal_outputs(
+                state=state,
+                out_dir=out_dir,
+                ranked_df=ranked_df,
+                gate=case_signal_gate,
+                terminal_kind="case_signal_gate",
+            )
+        (out_dir / "terminal_case_signal_gate.json").unlink(missing_ok=True)
+
+        # Stage 3.5 is non-gating by default. Only the explicit opt-in gate
+        # above may stop the workflow; it never changes Stage 3 ranks.
+        # Independently, a failed Stage-3 diagnostic gate stops the ranking
+        # workflow that begins at Stage 4.
+        if diagnostic_gate.get("status") != "pass":
+            logger.info(
+                "=== Case %s stopped before Stage 4 by Stage-3 diagnostic gate: %s ===",
+                case_id,
+                diagnostic_gate.get("reason_code"),
+            )
+            return self._write_terminal_no_signal_outputs(
+                state=state,
+                out_dir=out_dir,
+                ranked_df=ranked_df,
+                gate=diagnostic_gate,
+            )
+        if end_stage == 3:
+            return self._partial_result(
+                case_id=case_id, out_dir=out_dir, completed_stage=3,
+                top=ranked_df.head(5).to_dict("records"),
+                case_signal=state.case_signal,
+            )
 
         # =================== STAGE 4 ===================
-        logger.info("--- Stage 4: Frontier consultation (conditional) ---")
-        frontier_output, frontier_flags = self._stage4_frontier(state, ranked_df, out_dir)
+        if start_stage <= 4:
+            logger.info("--- Stage 4: Frontier consultation (conditional) ---")
+            frontier_output, frontier_flags = self._stage4_frontier(state, ranked_df, out_dir)
+        else:
+            logger.info("--- Stage 4: Reusing saved frontier consultation ---")
+            frontier_path = out_dir / "stage4_frontier_output.json"
+            frontier_output = (
+                self._read_saved_json(frontier_path) if frontier_path.is_file() else {}
+            )
+            frontier_flags = self._frontier_flags_from_output(frontier_output)
         state.frontier_output = frontier_output
 
         # =================== STAGE 5 ===================
-        logger.info("--- Stage 5: Audit ---")
-        audit_results, ranking_after_audit = self._stage5_audit(
-            state, ranked_df, frontier_flags
-        )
-        ranking_after_audit = self._ensure_group_columns(ranking_after_audit)
+        if start_stage <= 5:
+            logger.info("--- Stage 5: Audit ---")
+            audit_results, ranking_after_audit = self._stage5_audit(
+                state, ranked_df, frontier_flags
+            )
+            ranking_after_audit = self._ensure_group_columns(ranking_after_audit)
+            write_json(audit_results, out_dir / "stage5_audit_results.json")
+            ranking_after_audit.to_csv(
+                out_dir / "stage5_ranking_after_audit.tsv", sep="\t", index=False
+            )
+        else:
+            logger.info("--- Stage 5: Reusing saved audit ---")
+            audit_results = self._read_saved_json(out_dir / "stage5_audit_results.json")
+            ranking_after_audit = pd.read_csv(
+                out_dir / "stage5_ranking_after_audit.tsv", sep="\t"
+            )
+            ranking_after_audit = self._ensure_group_columns(ranking_after_audit)
         state.audit_results = audit_results
         state.ranking_after_audit = ranking_after_audit
-        write_json(audit_results, out_dir / "stage5_audit_results.json")
-        ranking_after_audit.to_csv(out_dir / "stage5_ranking_after_audit.tsv", sep="\t", index=False)
 
         # =================== STAGE 6 ===================
-        logger.info("--- Stage 6: Pairwise adjudication ---")
-        pairwise_subtype = self._stage6_pairwise(
-            state, ranking_after_audit, audit_results, frontier_flags, track="subtype"
-        )
-        state.pairwise_results_subtype = pairwise_subtype
-        write_json(pairwise_subtype, out_dir / "stage6_pairwise_results_subtype.json")
-
-        # Group-level pairwise (on group IDs)
         group_ranked_df = self._aggregate_to_group(ranking_after_audit, frontier_flags)
-        pairwise_group = self._stage6_pairwise(
-            state, group_ranked_df, audit_results, frontier_flags, track="group",
-        ) if len(group_ranked_df) > 1 else []
+        if start_stage <= 6:
+            logger.info("--- Stage 6: Pairwise adjudication ---")
+            pairwise_subtype = self._stage6_pairwise(
+                state, ranking_after_audit, audit_results, frontier_flags, track="subtype"
+            )
+            write_json(pairwise_subtype, out_dir / "stage6_pairwise_results_subtype.json")
+            pairwise_group = self._stage6_pairwise(
+                state, group_ranked_df, audit_results, frontier_flags, track="group",
+            ) if len(group_ranked_df) > 1 else []
+            write_json(pairwise_group, out_dir / "stage6_pairwise_results_group.json")
+        else:
+            logger.info("--- Stage 6: Reusing saved pairwise adjudication ---")
+            pairwise_subtype = self._read_saved_json(
+                out_dir / "stage6_pairwise_results_subtype.json"
+            )
+            pairwise_group = self._read_saved_json(
+                out_dir / "stage6_pairwise_results_group.json"
+            )
+        state.pairwise_results_subtype = pairwise_subtype
         state.pairwise_results_group = pairwise_group
-        write_json(pairwise_group, out_dir / "stage6_pairwise_results_group.json")
 
         # =================== STAGE 7 ===================
-        logger.info("--- Stage 7: Rank aggregation ---")
-        reranked_subtype = aggregate_rank(
-            ranking_after_audit, pairwise_subtype, self.cfg, track_name="subtype"
-        )
-        reranked_subtype = self._ensure_group_columns(reranked_subtype)
+        if start_stage <= 7:
+            logger.info("--- Stage 7: Rank aggregation ---")
+            reranked_subtype = aggregate_rank(
+                ranking_after_audit, pairwise_subtype, self.cfg, track_name="subtype"
+            )
+            reranked_subtype = self._ensure_group_columns(reranked_subtype)
+            reranked_subtype.to_csv(
+                out_dir / "stage7_reranked_subtype.tsv", sep="\t", index=False
+            )
+            reranked_group = aggregate_rank(
+                group_ranked_df, pairwise_group, self.cfg, track_name="group"
+            ) if len(group_ranked_df) > 1 else group_ranked_df
+            reranked_group.to_csv(
+                out_dir / "stage7_reranked_group.tsv", sep="\t", index=False
+            )
+        else:
+            logger.info("--- Stage 7: Reusing saved aggregated ranks ---")
+            reranked_subtype = self._ensure_group_columns(pd.read_csv(
+                out_dir / "stage7_reranked_subtype.tsv", sep="\t"
+            ))
+            reranked_group = pd.read_csv(
+                out_dir / "stage7_reranked_group.tsv", sep="\t"
+            )
         state.reranked_subtype = reranked_subtype
-        reranked_subtype.to_csv(out_dir / "stage7_reranked_subtype.tsv", sep="\t", index=False)
-
-        reranked_group = aggregate_rank(
-            group_ranked_df, pairwise_group, self.cfg, track_name="group"
-        ) if len(group_ranked_df) > 1 else group_ranked_df
-        reranked_group = self._ensure_group_columns(reranked_group)
         state.reranked_group = reranked_group
-        reranked_group.to_csv(out_dir / "stage7_reranked_group.tsv", sep="\t", index=False)
 
         # =================== STAGE 8 ===================
-        logger.info("--- Stage 8: Reconciliation ---")
-        reconciled = reconcile(
-            reranked_subtype, reranked_group, state, self.kg_index, self.cfg,
-            llm=self.text_llm, prompt_dir=self.prompt_dir,
-        )
-        reconciled_df = reconciled.get("reconciled_df")
-        if isinstance(reconciled_df, pd.DataFrame):
-            reconciled_df = self._ensure_group_columns(reconciled_df)
-            reconciled["reconciled_df"] = reconciled_df
-            reconciled_df.to_csv(out_dir / "stage8_reconciled_ranking.tsv", sep="\t", index=False)
+        if start_stage <= 8:
+            logger.info("--- Stage 8: Reconciliation ---")
+            reconciled = reconcile(
+                reranked_subtype, reranked_group, state, self.kg_index, self.cfg,
+                llm=self.text_llm, prompt_dir=self.prompt_dir,
+            )
+            reconciled_df = reconciled.get("reconciled_df")
+            if isinstance(reconciled_df, pd.DataFrame):
+                reconciled_df = self._ensure_group_columns(reconciled_df)
+                reconciled["reconciled_df"] = reconciled_df
+                reconciled_df.to_csv(
+                    out_dir / "stage8_reconciled_ranking.tsv", sep="\t", index=False
+                )
 
-            final_df, final_ranking = apply_final_fusion(reconciled_df, self.cfg)
-            final_df = self._ensure_group_columns(final_df)
-            reconciled["final_df"] = final_df
-            reconciled["final_ranking"] = final_ranking
-            reconciled["final_top_subtype"] = final_ranking.get("top_subtype")
-            final_df.to_csv(out_dir / "stage8_final_fusion.tsv", sep="\t", index=False)
+                final_df, final_ranking = apply_final_fusion(reconciled_df, self.cfg)
+                final_df = self._ensure_group_columns(final_df)
+                reconciled["final_df"] = final_df
+                reconciled["final_ranking"] = final_ranking
+                reconciled["final_top_subtype"] = final_ranking.get("top_subtype")
+                final_df.to_csv(
+                    out_dir / "stage8_final_fusion.tsv", sep="\t", index=False
+                )
+                final_group_df = self._aggregate_to_group(final_df)
+                final_group_df.to_csv(
+                    out_dir / "stage8_final_group_ranking.tsv", sep="\t", index=False
+                )
+            else:
+                reconciled["final_ranking"] = {
+                    "enabled": False, "method": "unavailable", "top_subtype": None
+                }
+                reconciled["final_top_subtype"] = reconciled.get("top_subtype")
+
+            state.reconciled = {
+                "top_subtype": reconciled.get("top_subtype"),
+                "top_group": reconciled.get("top_group"),
+                "final_top_subtype": reconciled.get("final_top_subtype"),
+                "final_ranking": reconciled.get("final_ranking"),
+                "disagreement": reconciled.get("disagreement", False),
+                "tiebreaker": reconciled.get("tiebreaker"),
+                "method": reconciled.get("method", ""),
+            }
+            write_json(state.reconciled, out_dir / "stage8_reconciled.json")
         else:
-            reconciled["final_ranking"] = {"enabled": False, "method": "unavailable", "top_subtype": None}
-            reconciled["final_top_subtype"] = reconciled.get("top_subtype")
+            logger.info("--- Stage 8: Reusing saved final fusion ---")
+            state.reconciled = self._read_saved_json(out_dir / "stage8_reconciled.json")
+            final_df = self._ensure_group_columns(pd.read_csv(
+                out_dir / "stage8_final_fusion.tsv", sep="\t"
+            ))
+            reconciled_df_path = out_dir / "stage8_reconciled_ranking.tsv"
+            reconciled_df = (
+                self._ensure_group_columns(pd.read_csv(reconciled_df_path, sep="\t"))
+                if reconciled_df_path.is_file() else final_df.copy()
+            )
+            reconciled = {
+                **state.reconciled,
+                "reconciled_df": reconciled_df,
+                "final_df": final_df,
+            }
 
-        state.reconciled = {
-            "top_subtype": reconciled.get("top_subtype"),
-            "top_group": reconciled.get("top_group"),
-            "final_top_subtype": reconciled.get("final_top_subtype"),
-            "final_ranking": reconciled.get("final_ranking"),
-            "disagreement": reconciled.get("disagreement", False),
-            "tiebreaker": reconciled.get("tiebreaker"),
-            "method": reconciled.get("method", ""),
-        }
-        write_json(state.reconciled, out_dir / "stage8_reconciled.json")
+        if end_stage == 8:
+            final_for_result = (
+                reconciled.get("final_df")
+                if isinstance(reconciled.get("final_df"), pd.DataFrame)
+                else reranked_subtype
+            )
+            return self._partial_result(
+                case_id=case_id, out_dir=out_dir, completed_stage=8,
+                top=final_for_result.head(5).to_dict("records"),
+                case_signal=state.case_signal,
+            )
 
-        # =================== STAGE 9A / 9B ===================
-        logger.info("--- Stage 9A: Group-level clinical synthesis ---")
+        # Build the deterministic Stage 10 recommendation scaffold before the
+        # Stage 9 LLM call.  It is persisted only in Stage 10 below, but giving
+        # the same rows to Stage 9 keeps the clinician-facing prose aligned with
+        # the auditable recommendation table.
+        next_cfg = cfg_get(self.cfg, "next_steps", {})
+        recommendations = pd.DataFrame(columns=RECOMMENDATION_COLUMNS)
+        selected_groups = pd.DataFrame()
+        next_step_metadata: Dict[str, Any] = {}
+        next_steps_enabled = bool(cfg_get(next_cfg, "enabled", True))
+
+        # =================== STAGE 9 ===================
+        logger.info("--- Stage 9: Group-level clinical synthesis ---")
         final_df_for_scorecard = (
             reconciled["final_df"] if isinstance(reconciled.get("final_df"), pd.DataFrame)
             else reconciled["reconciled_df"] if isinstance(reconciled.get("reconciled_df"), pd.DataFrame)
@@ -539,16 +1350,40 @@ class RareMindHost:
             reconciled["final_df"] = final_df_for_scorecard
         elif isinstance(reconciled.get("reconciled_df"), pd.DataFrame):
             reconciled["reconciled_df"] = final_df_for_scorecard
-        subtype_reconciled_for_group = (
-            reconciled_df if isinstance(reconciled_df, pd.DataFrame) else reranked_subtype
+        if next_steps_enabled:
+            recommendations, _raw_actions, selected_groups, next_step_metadata = (
+                build_next_step_recommendations(
+                    final_df=final_df_for_scorecard,
+                    kg=self.kg,
+                    embedder=self.embedder,
+                    disease_top_k=int(cfg_get(next_cfg, "disease_top_k", 10)),
+                    subtype_rank_cutoff=int(cfg_get(next_cfg, "subtype_rank_cutoff", 30)),
+                    action_top_k=int(cfg_get(next_cfg, "action_top_k", 10)),
+                    department_top_k=int(cfg_get(next_cfg, "department_top_k", 5)),
+                    fields=cfg_get(
+                        next_cfg, "action_fields", ["testing", "initial_evaluations"]
+                    ),
+                    cluster_threshold=float(
+                        cfg_get(next_cfg, "cluster_similarity_threshold", 0.82)
+                    ),
+                    normalized_actions=self.next_step_registry,
+                )
+            )
+        structured_next_steps = recommendations.to_dict("records")
+        # Stage 9 explains the actual final fusion output. It no longer builds a
+        # second subtype report or collapses the pre-fusion reconciliation table.
+        final_subtypes_for_group = self._ensure_group_columns(final_df_for_scorecard)
+        final_group_path = out_dir / "stage8_final_group_ranking.tsv"
+        group_report_ranking = (
+            pd.read_csv(final_group_path, sep="\t")
+            if final_group_path.is_file()
+            else self._aggregate_to_group(final_subtypes_for_group)
         )
-        subtype_reconciled_for_group = self._ensure_group_columns(subtype_reconciled_for_group)
-        group_report_ranking = collapse_reconciled_groups(subtype_reconciled_for_group)
         group_report_ranking.to_csv(
             out_dir / "stage9a_group_ranking.tsv", sep="\t", index=False
         )
         group_scorecard = build_group_scorecard(
-            state, group_report_ranking, subtype_reconciled_for_group, audit_results,
+            state, group_report_ranking, final_subtypes_for_group, audit_results,
             reconciled, frontier_output,
             top_k=self.cfg.output.scorecard_top_k,
             kg=self.kg,
@@ -556,50 +1391,28 @@ class RareMindHost:
             pairwise_group=pairwise_group,
             pairwise_subtype=pairwise_subtype,
             synthesis_config=cfg_get(self.cfg, "stage9", {}),
+            structured_next_steps=structured_next_steps,
         )
         state.group_scorecard = group_scorecard
+        state.scorecard = group_scorecard
+        group_scorecard["case_signal"] = state.case_signal
         if self.cfg.output.save_scorecard_json:
-            write_json(group_scorecard, out_dir / "stage9a_group_reasoning_report.json")
+            write_json(group_scorecard, out_dir / "stage9_reasoning_report.json")
         if self.cfg.output.save_scorecard_txt:
-            (out_dir / "stage9a_group_reasoning_report.txt").write_text(
+            (out_dir / "stage9_reasoning_report.txt").write_text(
                 format_scorecard_text(group_scorecard).rstrip() + "\n", encoding="utf-8"
             )
         if bool(cfg_get(self.cfg.output, "save_scorecard_pdf", True)):
             render_stage9_pdf(
-                group_scorecard, out_dir / "stage9a_group_reasoning_report.pdf",
-                case_id=state.case_id, report_level="a",
+                group_scorecard, out_dir / "stage9_reasoning_report.pdf",
+                case_id=state.case_id, report_level="group",
             )
-
-        logger.info("--- Stage 9B: Exact subtype-level clinical synthesis ---")
-        scorecard = build_scorecard(
-            state, final_df_for_scorecard, audit_results,
-            reconciled, frontier_output,
-            top_k=self.cfg.output.scorecard_top_k,
-            kg=self.kg,
-            llm=self.text_llm,
-            pairwise_subtype=pairwise_subtype,
-            synthesis_config=cfg_get(self.cfg, "stage9", {}),
-        )
-        state.scorecard = scorecard
-        scorecard["case_signal"] = state.case_signal
-
-        if self.cfg.output.save_scorecard_json:
-            write_json(scorecard, out_dir / "stage9_reasoning_report.json")
-            write_json(scorecard, out_dir / "stage9b_subtype_reasoning_report.json")
-        if self.cfg.output.save_scorecard_txt:
-            report_text = format_scorecard_text(scorecard)
-            (out_dir / "stage9_reasoning_report.txt").write_text(
-                report_text.rstrip() + "\n", encoding="utf-8"
-            )
-            (out_dir / "stage9b_subtype_reasoning_report.txt").write_text(
-                report_text.rstrip() + "\n", encoding="utf-8"
-            )
-        if bool(cfg_get(self.cfg.output, "save_scorecard_pdf", True)):
-            render_stage9_pdf(
-                scorecard, out_dir / "stage9b_subtype_reasoning_report.pdf",
-                case_id=state.case_id, report_level="b",
-            )
-        (out_dir / "stage9_reasoning_report.pdf").unlink(missing_ok=True)
+        for legacy_name in (
+            "stage9a_group_reasoning_report.json", "stage9a_group_reasoning_report.txt",
+            "stage9a_group_reasoning_report.pdf", "stage9b_subtype_reasoning_report.json",
+            "stage9b_subtype_reasoning_report.txt", "stage9b_subtype_reasoning_report.pdf",
+        ):
+            (out_dir / legacy_name).unlink(missing_ok=True)
 
         # Rank trajectory
         if self.cfg.output.save_rank_trajectory:
@@ -610,29 +1423,9 @@ class RareMindHost:
 
         # =================== STAGE 10 ===================
         logger.info("--- Stage 10: Next-test and next-step recommendations ---")
-        next_cfg = cfg_get(self.cfg, "next_steps", {})
         next_steps_payload: Dict[str, Any]
-        recommendations = pd.DataFrame(columns=RECOMMENDATION_COLUMNS)
-        if bool(cfg_get(next_cfg, "enabled", True)):
-            disease_top_k = int(cfg_get(next_cfg, "disease_top_k", 10))
-            action_top_k = int(cfg_get(next_cfg, "action_top_k", 10))
-            action_fields = cfg_get(
-                next_cfg, "action_fields", ["testing", "initial_evaluations"]
-            )
-            cluster_threshold = float(
-                cfg_get(next_cfg, "cluster_similarity_threshold", 0.90)
-            )
-            recommendations, _raw_actions, selected_groups, metadata = (
-                build_next_step_recommendations(
-                    final_df=final_df_for_scorecard,
-                    kg=self.kg,
-                    embedder=self.embedder,
-                    disease_top_k=disease_top_k,
-                    action_top_k=action_top_k,
-                    fields=action_fields,
-                    cluster_threshold=cluster_threshold,
-                )
-            )
+        if next_steps_enabled:
+            metadata = next_step_metadata
             next_steps_payload = {
                 "case_id": case_id,
                 "status": "complete",
@@ -656,36 +1449,13 @@ class RareMindHost:
                 "recommendations": [],
             }
 
-        # Stage 10 intentionally has one canonical artifact. Recommendation-level
-        # provenance is already represented by the supporting group/disease fields;
-        # run metadata is repeated on each row for a self-contained TSV.
-        stage10_table = recommendations.copy()
-        if stage10_table.empty:
-            stage10_table = pd.DataFrame([
-                {column: pd.NA for column in RECOMMENDATION_COLUMNS}
-            ])
-        stage10_metadata = next_steps_payload.get("metadata", {})
-        context_columns = {
-            "case_id": case_id,
-            "status": next_steps_payload.get("status", "complete"),
-            "disease_top_k": stage10_metadata.get("disease_top_k"),
-            "action_top_k": stage10_metadata.get("action_top_k"),
-            "source_fields": "|".join(stage10_metadata.get("source_fields", [])),
-            "selected_disease_groups": stage10_metadata.get("selected_disease_groups"),
-            "raw_action_mentions": stage10_metadata.get("raw_action_mentions"),
-            "normalization_method": stage10_metadata.get("normalization_method"),
-            "embedding_model": stage10_metadata.get("embedding_model"),
-            "cluster_similarity_threshold": stage10_metadata.get(
-                "cluster_similarity_threshold"
-            ),
-            "source_disease_groups_json": json.dumps(
-                next_steps_payload.get("source_disease_groups", []),
-                ensure_ascii=False,
-                default=str,
-            ),
-        }
-        for column, value in reversed(tuple(context_columns.items())):
-            stage10_table.insert(0, column, value)
+        # Stage 10 has one concise clinician-facing artifact. Detailed subtype
+        # provenance remains internal to aggregation and is not repeated per row.
+        stage10_table = stage10_output_table(
+            recommendations,
+            case_id=case_id,
+            status=next_steps_payload.get("status", "complete"),
+        )
         for legacy_name in (
             "stage10_next_steps.json",
             "stage10_next_steps.txt",
@@ -700,7 +1470,7 @@ class RareMindHost:
 
         return {
             "case_id": case_id,
-            "top": scorecard.get("top_candidates", [])[:5],
+            "top": group_scorecard.get("top_candidates", [])[:5],
             "output_dir": str(out_dir),
             "reconciled": state.reconciled,
             "case_signal": state.case_signal,
@@ -711,7 +1481,10 @@ class RareMindHost:
     def can_resume_from_stage8(cls, output_dir: str | Path) -> bool:
         """Whether saved artifacts are sufficient to run only Stages 9–10."""
         folder = Path(output_dir)
-        return all((folder / name).is_file() for name in cls._STAGE8_RESUME_FILES)
+        return all(
+            cls.checkpoint_file_is_valid(folder / name)
+            for name in cls._STAGE8_RESUME_FILES
+        )
 
     @staticmethod
     def _read_saved_json(path: Path) -> Any:
@@ -733,6 +1506,13 @@ class RareMindHost:
         cards = value.get("top_candidates")
         if not isinstance(cards, list) or not cards:
             return None
+        metadata = value.get("synthesis_metadata", {}) or {}
+        if metadata.get("prompt_version") != "stage9_group_only_v4_final_fusion":
+            return None
+        if value.get("report_level") != "group":
+            return None
+        if (value.get("reconciled", {}) or {}).get("method") != "stage8_final_fusion_group_collapse":
+            return None
         return value
 
     def _save_stage10_from_final_ranking(
@@ -745,58 +1525,30 @@ class RareMindHost:
         """Generate the single canonical Stage 10 TSV from a saved Final Rank."""
         next_cfg = cfg_get(self.cfg, "next_steps", {})
         recommendations = pd.DataFrame(columns=RECOMMENDATION_COLUMNS)
-        selected_groups = pd.DataFrame()
-        metadata: Dict[str, Any] = {}
         status = "disabled"
         if bool(cfg_get(next_cfg, "enabled", True)):
-            recommendations, _raw_actions, selected_groups, metadata = (
+            recommendations, _raw_actions, _selected_groups, _metadata = (
                 build_next_step_recommendations(
                     final_df=final_df,
                     kg=self.kg,
                     embedder=self.embedder,
                     disease_top_k=int(cfg_get(next_cfg, "disease_top_k", 10)),
+                    subtype_rank_cutoff=int(cfg_get(next_cfg, "subtype_rank_cutoff", 30)),
                     action_top_k=int(cfg_get(next_cfg, "action_top_k", 10)),
+                    department_top_k=int(cfg_get(next_cfg, "department_top_k", 5)),
                     fields=cfg_get(
                         next_cfg, "action_fields", ["testing", "initial_evaluations"]
                     ),
                     cluster_threshold=float(
-                        cfg_get(next_cfg, "cluster_similarity_threshold", 0.90)
+                        cfg_get(next_cfg, "cluster_similarity_threshold", 0.82)
                     ),
+                    normalized_actions=self.next_step_registry,
                 )
             )
             status = "complete"
-
-        source_columns = [
-            column for column in (
-                "final_rank", "group_id", "group_name", "disease_id", "disease_name",
-            ) if column in selected_groups.columns
-        ]
-        source_groups = (
-            selected_groups[source_columns].to_dict("records")
-            if source_columns else []
+        table = stage10_output_table(
+            recommendations, case_id=case_id, status=status,
         )
-        table = recommendations.copy()
-        if table.empty:
-            table = pd.DataFrame([
-                {column: pd.NA for column in RECOMMENDATION_COLUMNS}
-            ])
-        context_columns = {
-            "case_id": case_id,
-            "status": status,
-            "disease_top_k": metadata.get("disease_top_k"),
-            "action_top_k": metadata.get("action_top_k"),
-            "source_fields": "|".join(metadata.get("source_fields", [])),
-            "selected_disease_groups": metadata.get("selected_disease_groups"),
-            "raw_action_mentions": metadata.get("raw_action_mentions"),
-            "normalization_method": metadata.get("normalization_method"),
-            "embedding_model": metadata.get("embedding_model"),
-            "cluster_similarity_threshold": metadata.get("cluster_similarity_threshold"),
-            "source_disease_groups_json": json.dumps(
-                source_groups, ensure_ascii=False, default=str,
-            ),
-        }
-        for column, value in reversed(tuple(context_columns.items())):
-            table.insert(0, column, value)
         table.to_csv(out_dir / "stage10_next_steps.tsv", sep="\t", index=False)
         return recommendations.to_dict("records")
 
@@ -806,20 +1558,24 @@ class RareMindHost:
         case_id: str,
         output_dir: str,
         note_path: Optional[str] = None,
+        force_stage9_10: bool = False,
     ) -> Dict[str, Any]:
         """Resume a partially completed case without changing Stages 1–8.
 
         A valid Stage 9 JSON is reused and its text rendering is repaired when
         absent. Stage 10 is generated only when its canonical TSV is absent.
+        ``force_stage9_10`` regenerates the coupled reporting bundle while
+        leaving every Stage 1–8 artifact untouched.
         """
         out_dir = Path(output_dir)
         if not self.can_resume_from_stage8(out_dir):
             missing = [
                 name for name in self._STAGE8_RESUME_FILES
-                if not (out_dir / name).is_file()
+                if not self.checkpoint_file_is_valid(out_dir / name)
             ]
             raise FileNotFoundError(
-                f"Case {case_id} cannot resume at Stage 9; missing: {', '.join(missing)}"
+                f"Case {case_id} cannot resume at Stage 9; missing or invalid: "
+                + ", ".join(missing)
             )
 
         s1 = self._read_saved_json(out_dir / "stage1_extraction.json")
@@ -857,6 +1613,9 @@ class RareMindHost:
         state.family_history = family_history
         state.testing = s1.get("testing", []) or []
         state.gene_mentions = genes.get("gene_mentions", s1.get("gene_mentions", [])) or []
+        state.extraction_diagnostics = s1.get("extraction_diagnostics", {}) or {}
+        state.family_history_sanitization = s1.get("family_history_sanitization", {}) or {}
+        state.extracted_entities = s1.get("extracted_entities", []) or []
         state.vcf_summary = genes.get("vcf_summary", s1.get("vcf_summary", [])) or []
         state.normalized_hpo = [
             NormalizedPhenotype(**item) for item in phenotypes if isinstance(item, dict)
@@ -867,23 +1626,83 @@ class RareMindHost:
         state.ranked = pd.read_csv(out_dir / "stage3_composite_ranking.tsv", sep="\t")
 
         case_signal_path = out_dir / "stage3_5_case_signal.json"
+        resume_case_signal_cfg = cfg_get(self.cfg, "case_signal", {})
+        expected_case_signal_version = str(cfg_get(
+            resume_case_signal_cfg,
+            "method_version",
+            "raremind-case-signal-v4.0-guideline-grounded-triage",
+        ))
+        reuse_case_signal = False
         if case_signal_path.is_file():
-            state.case_signal = self._read_saved_json(case_signal_path)
-        elif bool(cfg_get(cfg_get(self.cfg, "case_signal", {}), "enabled", True)):
+            saved_case_signal = self._read_saved_json(case_signal_path)
+            saved_version = str((saved_case_signal.get("method") or {}).get("version") or "")
+            reuse_case_signal = bool(
+                saved_version == expected_case_signal_version
+                and "case_signal_class" in saved_case_signal
+                and "diagnostic_rankability" in saved_case_signal
+            )
+            if reuse_case_signal:
+                state.case_signal = saved_case_signal
+        if not reuse_case_signal and (
+            bool(cfg_get(resume_case_signal_cfg, "enabled", True))
+            or bool(cfg_get(cfg_get(resume_case_signal_cfg, "gating", {}), "enabled", False))
+        ):
             logger.info("--- Stage 3.5: Resume from saved Stage 3 ranking ---")
+            diagnostic_gate_path = out_dir / "stage3_diagnostic_gate.json"
+            saved_diagnostic_gate = (
+                self._read_saved_json(diagnostic_gate_path)
+                if diagnostic_gate_path.is_file() else None
+            )
             state.case_signal = build_case_signal_assessment(
                 patient_state=state,
                 ranked_df=state.ranked,
                 hpo=self.hpo,
-                config=cfg_get(self.cfg, "case_signal", {}),
+                config=resume_case_signal_cfg,
                 llm=self.text_llm,
+                diagnostic_gate=saved_diagnostic_gate,
             )
             write_json(state.case_signal, case_signal_path)
+
+        resume_case_signal_gate = case_signal_gate_decision(
+            state.case_signal, resume_case_signal_cfg
+        )
+        write_json(resume_case_signal_gate, out_dir / "stage3_5_gate.json")
+        if resume_case_signal_gate["triggered"]:
+            return self._write_terminal_no_signal_outputs(
+                state=state,
+                out_dir=out_dir,
+                ranked_df=state.ranked,
+                gate=resume_case_signal_gate,
+                terminal_kind="case_signal_gate",
+            )
+        (out_dir / "terminal_case_signal_gate.json").unlink(missing_ok=True)
 
         final_df = pd.read_csv(out_dir / "stage8_final_fusion.tsv", sep="\t")
         final_df = self._ensure_group_columns(final_df)
         if "final_rank" in final_df.columns:
             final_df = final_df.sort_values("final_rank", kind="stable").reset_index(drop=True)
+        next_cfg = cfg_get(self.cfg, "next_steps", {})
+        resume_recommendations = pd.DataFrame(columns=RECOMMENDATION_COLUMNS)
+        if bool(cfg_get(next_cfg, "enabled", True)):
+            resume_recommendations, _raw_actions, _selected_groups, _metadata = (
+                build_next_step_recommendations(
+                    final_df=final_df,
+                    kg=self.kg,
+                    embedder=self.embedder,
+                    disease_top_k=int(cfg_get(next_cfg, "disease_top_k", 10)),
+                    subtype_rank_cutoff=int(cfg_get(next_cfg, "subtype_rank_cutoff", 30)),
+                    action_top_k=int(cfg_get(next_cfg, "action_top_k", 10)),
+                    department_top_k=int(cfg_get(next_cfg, "department_top_k", 5)),
+                    fields=cfg_get(
+                        next_cfg, "action_fields", ["testing", "initial_evaluations"]
+                    ),
+                    cluster_threshold=float(
+                        cfg_get(next_cfg, "cluster_similarity_threshold", 0.82)
+                    ),
+                    normalized_actions=self.next_step_registry,
+                )
+            )
+        structured_next_steps = resume_recommendations.to_dict("records")
         audit_results = self._read_saved_json(out_dir / "stage5_audit_results.json")
         pairwise = self._read_saved_json(out_dir / "stage6_pairwise_results_subtype.json")
         reconciled = self._read_saved_json(out_dir / "stage8_reconciled.json")
@@ -894,13 +1713,15 @@ class RareMindHost:
         state.reconciled = reconciled
         state.frontier_output = frontier
 
-        reconciled_ranking_path = out_dir / "stage8_reconciled_ranking.tsv"
-        subtype_reconciled_for_group = (
-            pd.read_csv(reconciled_ranking_path, sep="\t")
-            if reconciled_ranking_path.is_file() else final_df.copy()
+        final_subtypes_for_group = self._ensure_group_columns(final_df.copy())
+        final_group_path = out_dir / "stage8_final_group_ranking.tsv"
+        group_df = (
+            pd.read_csv(final_group_path, sep="\t")
+            if final_group_path.is_file()
+            else self._aggregate_to_group(final_subtypes_for_group)
         )
-        subtype_reconciled_for_group = self._ensure_group_columns(subtype_reconciled_for_group)
-        group_df = collapse_reconciled_groups(subtype_reconciled_for_group)
+        if not final_group_path.is_file():
+            group_df.to_csv(final_group_path, sep="\t", index=False)
         group_df.to_csv(out_dir / "stage9a_group_ranking.tsv", sep="\t", index=False)
         pairwise_group_path = out_dir / "stage6_pairwise_results_group.json"
         pairwise_group = (
@@ -909,82 +1730,61 @@ class RareMindHost:
         state.reranked_group = group_df
         state.pairwise_results_group = pairwise_group
 
-        stage9a_path = out_dir / "stage9a_group_reasoning_report.json"
-        group_scorecard = self._valid_saved_stage9(stage9a_path)
-        if (
-            group_scorecard is not None
-            and (group_scorecard.get("reconciled", {}) or {}).get("method")
-            != "stage8_reconciled_group_name_collapse"
-        ):
-            logger.info("Case %s: rebuilding legacy Stage 9A with Stage 8 group collapse", case_id)
-            group_scorecard = None
+        stage9_path = out_dir / "stage9_reasoning_report.json"
+        group_scorecard = None if force_stage9_10 else self._valid_saved_stage9(stage9_path)
         if group_scorecard is None:
-            logger.info("--- Stage 9A: Resume group synthesis from saved ranking ---")
+            logger.info("--- Stage 9: Resume group synthesis from saved Final Rank ---")
             group_scorecard = build_group_scorecard(
-                state, group_df, subtype_reconciled_for_group, audit_results, reconciled, frontier,
+                state, group_df, final_subtypes_for_group, audit_results, reconciled, frontier,
                 top_k=self.cfg.output.scorecard_top_k,
                 kg=self.kg,
                 llm=self.text_llm,
                 pairwise_group=pairwise_group,
                 pairwise_subtype=pairwise,
                 synthesis_config=cfg_get(self.cfg, "stage9", {}),
+                structured_next_steps=structured_next_steps,
             )
-            write_json(group_scorecard, stage9a_path)
+            write_json(group_scorecard, stage9_path)
+        else:
+            logger.info("Case %s: valid final-fusion group Stage 9 exists; reusing it", case_id)
         group_scorecard["case_signal"] = state.case_signal
         state.group_scorecard = group_scorecard
+        state.scorecard = group_scorecard
         if self.cfg.output.save_scorecard_json:
-            write_json(group_scorecard, stage9a_path)
+            write_json(group_scorecard, stage9_path)
         if self.cfg.output.save_scorecard_txt:
-            (out_dir / "stage9a_group_reasoning_report.txt").write_text(
+            (out_dir / "stage9_reasoning_report.txt").write_text(
                 format_scorecard_text(group_scorecard).rstrip() + "\n", encoding="utf-8"
             )
         if bool(cfg_get(self.cfg.output, "save_scorecard_pdf", True)):
             render_stage9_pdf(
-                group_scorecard, out_dir / "stage9a_group_reasoning_report.pdf",
-                case_id=case_id, report_level="a",
+                group_scorecard, out_dir / "stage9_reasoning_report.pdf",
+                case_id=case_id, report_level="group",
             )
-
-        stage9_path = out_dir / "stage9_reasoning_report.json"
-        scorecard = self._valid_saved_stage9(stage9_path)
-        if scorecard is None:
-            logger.info("--- Stage 9: Resume from saved Stage 8 checkpoint ---")
-            scorecard = build_scorecard(
-                state, final_df, audit_results, reconciled, frontier,
-                top_k=self.cfg.output.scorecard_top_k,
-                kg=self.kg,
-                llm=self.text_llm,
-                pairwise_subtype=pairwise,
-                synthesis_config=cfg_get(self.cfg, "stage9", {}),
-            )
-            write_json(scorecard, stage9_path)
-        else:
-            logger.info("Case %s: valid Stage 9 exists; reusing it", case_id)
-        scorecard["case_signal"] = state.case_signal
-        if self.cfg.output.save_scorecard_txt:
-            text_path = out_dir / "stage9_reasoning_report.txt"
-            if not text_path.is_file():
-                text_path.write_text(
-                    format_scorecard_text(scorecard).rstrip() + "\n", encoding="utf-8"
-                )
-            (out_dir / "stage9b_subtype_reasoning_report.txt").write_text(
-                format_scorecard_text(scorecard).rstrip() + "\n", encoding="utf-8"
-            )
-        if self.cfg.output.save_scorecard_json:
-            write_json(scorecard, out_dir / "stage9b_subtype_reasoning_report.json")
-        if bool(cfg_get(self.cfg.output, "save_scorecard_pdf", True)):
-            render_stage9_pdf(
-                scorecard, out_dir / "stage9b_subtype_reasoning_report.pdf",
-                case_id=case_id, report_level="b",
-            )
-        (out_dir / "stage9_reasoning_report.pdf").unlink(missing_ok=True)
+        for legacy_name in (
+            "stage9a_group_reasoning_report.json", "stage9a_group_reasoning_report.txt",
+            "stage9a_group_reasoning_report.pdf", "stage9b_subtype_reasoning_report.json",
+            "stage9b_subtype_reasoning_report.txt", "stage9b_subtype_reasoning_report.pdf",
+        ):
+            (out_dir / legacy_name).unlink(missing_ok=True)
 
         stage10_path = out_dir / "stage10_next_steps.tsv"
-        if stage10_path.is_file():
-            logger.info("Case %s: Stage 10 exists; reusing it", case_id)
+        if stage10_path.is_file() and not force_stage9_10:
             stage10_table = pd.read_csv(stage10_path, sep="\t")
-            next_steps = stage10_table[
-                stage10_table.get("action", pd.Series(index=stage10_table.index, dtype=object)).notna()
-            ].to_dict("records")
+            output_types = set(stage10_table.get(
+                "output_type", pd.Series(dtype=object)
+            ).dropna())
+            current_schema = set(STAGE10_TABLE_COLUMNS).issubset(stage10_table.columns)
+            if current_schema and "investigation" in output_types:
+                logger.info("Case %s: current Stage 10 exists; reusing it", case_id)
+                next_steps = stage10_table[
+                    stage10_table.get("action", pd.Series(index=stage10_table.index, dtype=object)).notna()
+                ].to_dict("records")
+            else:
+                logger.info("Case %s: rebuilding legacy Stage 10 schema", case_id)
+                next_steps = self._save_stage10_from_final_ranking(
+                    case_id=case_id, final_df=final_df, out_dir=out_dir,
+                )
         else:
             logger.info("--- Stage 10: Resume from saved Final Rank ---")
             next_steps = self._save_stage10_from_final_ranking(
@@ -994,7 +1794,7 @@ class RareMindHost:
         logger.info("=== Case %s resumed without rerunning Stages 1–8 ===", case_id)
         return {
             "case_id": case_id,
-            "top": scorecard.get("top_candidates", [])[:5],
+            "top": group_scorecard.get("top_candidates", [])[:5],
             "output_dir": str(out_dir),
             "reconciled": reconciled,
             "case_signal": state.case_signal,
@@ -1028,6 +1828,9 @@ class RareMindHost:
                 state.family_history = cached.get("family_history", []) or []
                 state.testing = cached.get("testing", []) or []
                 state.gene_mentions = cached.get("gene_mentions", []) or []
+                state.extraction_diagnostics = cached.get("extraction_diagnostics", {}) or {}
+                state.family_history_sanitization = cached.get("family_history_sanitization", {}) or {}
+                state.extracted_entities = cached.get("extracted_entities", []) or []
                 out.update(cached)
                 out["stage1_cache_path"] = str(cache_path)
 
@@ -1049,6 +1852,7 @@ class RareMindHost:
             state.family_history = fam if isinstance(fam, list) else []
             state.testing = tests if isinstance(tests, list) else []
             state.gene_mentions = genes if isinstance(genes, list) else []
+            state.extraction_diagnostics = text_out.get("extraction_diagnostics", {}) or {}
 
             out["text_phenotypes"] = state.phenotype_mentions_text
             out["demographics"] = state.demographics
@@ -1142,8 +1946,10 @@ class RareMindHost:
             state.family_history, note=state.note_text, return_audit=True,
         )
         out["family_history"] = state.family_history
+        state.family_history_sanitization = family_audit
         out["family_history_sanitization"] = family_audit
         out["extracted_entities"] = self._build_extracted_entities(out)
+        state.extracted_entities = out["extracted_entities"]
         return out
 
     def _stage1_text_extraction_batch(
@@ -1356,6 +2162,9 @@ class RareMindHost:
         )
 
         if not all_ids:
+            # Preserve a broad candidate pool for later LLM reranking.  The
+            # downstream diagnostic evaluation treats these zero-score rows as
+            # unranked; they are not valid Original Stage-3 predictions.
             all_ids = set(list(self.kg_index.disease_name.keys())[: retrieval_initial_top_k(self.cfg)])
 
         # Cap by top_k
@@ -1386,7 +2195,17 @@ class RareMindHost:
     ):
         if not self.cfg.frontier.enabled or self.frontier is None:
             logger.info("Frontier stage disabled in config")
-            return {}, {}
+            disabled_output = {
+                "status": "disabled",
+                "enabled": False,
+                "underranked": [],
+                "overranked": [],
+            }
+            # Replace any frontier-on checkpoint from an earlier run.  Without
+            # this write, a later Stage-5+ resume could silently reload stale
+            # frontier flags even though frontier is now disabled.
+            write_json(disabled_output, out_dir / "stage4_frontier_output.json")
+            return disabled_output, {}
 
         patient_evidence = {
             "demographics": state.demographics,
@@ -1460,20 +2279,57 @@ class RareMindHost:
         subtype_df: pd.DataFrame,
         frontier_flags: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> pd.DataFrame:
-        """Collapse subtype-level ranking to group-level ranking."""
+        """Project unique subtypes to all memberships, then rank unique groups."""
         if not self.kg_index:
             return pd.DataFrame()
 
         frontier_flags = frontier_flags or {}
+        if subtype_df is None or subtype_df.empty:
+            return pd.DataFrame(columns=[
+                "disease_id", "disease_name", "group_id", "group_name",
+                "total_score", "adjusted_score", "final_score_group",
+                "source_score_column", "best_member_rank", "source_rank_column",
+                "audit_plausibility", "audit_multiplier", "audit_source",
+                "n_members", "member_ids", "has_clinical_signal",
+                "max_clinical_signal", "clinical_signal_sources",
+                "diagnostic_score", "score_policy",
+                "rank", "group_rank", "adjusted_rank",
+            ])
         rows: List[Dict[str, Any]] = []
         grouped: Dict[str, List[Dict[str, Any]]] = {}
-        for _, r in subtype_df.iterrows():
-            gid = r.get("group_id") or r.get("mondo_group_id") or r["disease_id"]
+        expanded = explode_group_memberships(subtype_df, self.kg_index)
+        for _, r in expanded.iterrows():
+            gid = str(r.get("group_id") or r["disease_id"])
             grouped.setdefault(gid, []).append(r.to_dict())
 
         for gid, members in grouped.items():
+            def clinical_signal_value(member: Dict[str, Any], column: str) -> float:
+                value = pd.to_numeric(member.get(column, 0.0), errors="coerce")
+                return 0.0 if pd.isna(value) else float(value)
+
             # best member's adjusted score is the group's initial score
-            scores = [float(m.get("adjusted_score", m.get("total_score", 0.0))) for m in members]
+            score_col = next(
+                (column for column in (
+                    "final_score", "reconciled_score", "final_score_subtype",
+                    "adjusted_score", "total_score",
+                ) if column in members[0]),
+                "total_score",
+            )
+            scores = [float(m.get(score_col, 0.0) or 0.0) for m in members]
+            diagnostic_scores = [
+                float(m.get("diagnostic_score", 0.0) or 0.0) for m in members
+            ]
+            rank_col = next(
+                (column for column in (
+                    "final_rank", "reconciled_rank", "reranked_rank_subtype",
+                    "adjusted_rank", "rank",
+                ) if column in members[0]),
+                None,
+            )
+            member_ranks = [
+                float(m.get(rank_col)) for m in members
+                if rank_col and pd.notna(m.get(rank_col))
+            ]
             plausibility_priority = {
                 "strong": 4,
                 "moderate": 3,
@@ -1493,7 +2349,20 @@ class RareMindHost:
                 audit_source = "frontier_overranked"
             else:
                 audit_source = next((source for source in member_sources if source), "")
-            member_ids = [str(m.get("disease_id", "")) for m in members]
+            member_ids = list(dict.fromkeys(str(m.get("disease_id", "")) for m in members))
+            signal_sources = sorted({
+                column
+                for column in CLINICAL_SIGNAL_COLUMNS
+                if any(clinical_signal_value(m, column) > 1e-12 for m in members)
+            })
+            max_clinical_signal = max(
+                (
+                    clinical_signal_value(m, column)
+                    for m in members
+                    for column in CLINICAL_SIGNAL_COLUMNS
+                ),
+                default=0.0,
+            )
             member_flag_types = {
                 (frontier_flags.get(member_id) or {}).get("flag_type", "")
                 for member_id in member_ids
@@ -1514,21 +2383,38 @@ class RareMindHost:
                 "group_name": group_name,
                 "total_score": max(scores) if scores else 0.0,
                 "adjusted_score": max(scores) if scores else 0.0,
+                "final_score_group": max(scores) if scores else 0.0,
+                "source_score_column": score_col,
+                "best_member_rank": min(member_ranks) if member_ranks else None,
+                "source_rank_column": rank_col or "",
                 "audit_plausibility": best_plausibility,
                 "audit_multiplier": max(float(m.get("audit_multiplier", 1.0)) for m in members),
                 "audit_source": audit_source,
-                "n_members": len(members),
+                "n_members": len(member_ids),
                 "member_ids": member_ids,
+                "has_clinical_signal": bool(signal_sources),
+                "max_clinical_signal": max_clinical_signal,
+                "clinical_signal_sources": signal_sources,
+                "diagnostic_score": (
+                    max(diagnostic_scores) if diagnostic_scores else 0.0
+                ),
+                "score_policy": (
+                    "non_demographic_clinical_only"
+                    if "diagnostic_score" in members[0]
+                    else "legacy_total_score"
+                ),
             })
 
         if not rows:
             return pd.DataFrame()
 
-        df = pd.DataFrame(rows).sort_values("adjusted_score", ascending=False).reset_index(drop=True)
+        df = pd.DataFrame(rows).sort_values(
+            "adjusted_score", ascending=False, kind="stable"
+        ).reset_index(drop=True)
         df["rank"] = df.index + 1
+        df["group_rank"] = df["rank"]
         df["adjusted_rank"] = df["rank"]
         return df
-
 
 # Backward-compatible import alias. RareGraph now refers to the knowledge graph;
 # new code should import RareMindHost.

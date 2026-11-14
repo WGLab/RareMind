@@ -104,6 +104,11 @@ class KGIndex:
     disease_name: Dict[str, str] = field(default_factory=dict)
     disease_narrative: Dict[str, str] = field(default_factory=dict)
     disease_onset_hpos: Dict[str, List[str]] = field(default_factory=dict)
+    # Canonical one-to-many hierarchy membership. ``disease_group`` remains a
+    # compatibility field for older callers and is populated only when a
+    # disease has exactly one group.
+    disease_groups: Dict[str, List[str]] = field(default_factory=dict)
+    disease_group_names: Dict[str, List[str]] = field(default_factory=dict)
     disease_group: Dict[str, str] = field(default_factory=dict)
     disease_aliases: Dict[str, List[str]] = field(default_factory=dict)
 
@@ -329,6 +334,8 @@ def precompute_kg_index(
             idx.disease_narrative[did] = nar.strip()
 
         # Group assignments are applied from data/mondo/hierarchy.json by the host.
+        idx.disease_groups[did] = []
+        idx.disease_group_names[did] = []
         idx.disease_group[did] = ""
 
         # Genes

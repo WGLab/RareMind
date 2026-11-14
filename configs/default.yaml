@@ -15,7 +15,7 @@ project:
 paths:
   # Path to the harmonized Mondo/OMIM/Orphanet/GeneReviews KG.
   # This is the large JSON you built. Adjust to your actual path.
-  kg_path: "data/knowledge_graph/Mondo_diseases_KG_combined.json"
+  kg_path: "data/knowledge_graph/RareGraph.json"
 
   # Full Mondo term dump for disease normalization.
   full_mondo: "data/knowledge_graph/complete_structured_mondo_kg.json"
@@ -39,7 +39,7 @@ paths:
 # ============================================================
 models:
   text_llm:
-    model_name: "google/medgemma-27b-it" #"Qwen/Qwen3-8B"
+    model_name: "Qwen/Qwen3-8B"
     temperature: 0.2
     max_tokens: 10000
     tensor_parallel_size: 1
@@ -110,14 +110,14 @@ scoring:
     phenotype: 2.0
     genotype: 3.0
     family_evidence: 1.0
-    demographics: 1.0
+    demographics: 0.0
     cases: 1.0
     specific_signal: 0.5
     incongruity_match: 0.0
     cooccurrence_pairs: 0.5
     semantic_similarity: 1.0
     phenotype_profile: 3.75
-    generic_guard: 1.0
+    generic_guard: 0.0
     anchor_cluster: 0.5
 
   # Bounded CPU-only phenotype similarity.
@@ -148,19 +148,29 @@ retrieval:
 case_signal:
   enabled: true
   llm_interpretation: true
-  high_ic_threshold: 6.0
-  crowding_fraction: 0.95
-  raw_top_reference: 8.0
-  max_ic_reference: 10.0
-  high_ic_count_reference: 3.0
-  organ_system_reference: 8.0
-  genetic_threshold: 75.0
-  low_signal_threshold: 35.0
-  high_signal_threshold: 75.0
-  group_weights:
-    score_shape: 0.30
-    hpo_specificity: 0.65
-    family_history: 0.05
+  method_version: "raremind-case-signal-v4.0-guideline-grounded-triage"
+  # Used only to stratify phenotype specificity in the deidentified evidence
+  # packet. Stage 3.5 remains categorical, non-gating, and uncalibrated.
+  high_ic_threshold: 5.0
+  # Optional operational gate. The assessment is non-gating by default.
+  # When enabled, only the configured classes stop before Stage 4.
+  gating:
+    enabled: false
+    stop_classes:
+      - "control_or_acquired_signal_present"
+      - "insufficient_information"
+    stop_on_review_required: false
+
+# ============================================================
+# Stage 3 diagnostic eligibility gate
+# ============================================================
+# Demographics and nonspecific score components cannot establish disease
+# candidacy or affect diagnostic ordering. Cases with no positive
+# disease-specific signal, all-zero scores, or a completely flat clinically
+# supported score vector terminate before Stage 4/frontier/audit/reranking.
+# Stage 3.5 remains independent and non-gating.
+clinical_gate:
+  score_tolerance: 1.0e-12
 
 # ============================================================
 # Frontier consultation (Stage 4) — CONDITIONAL, at most 1 API call per patient
@@ -171,7 +181,7 @@ case_signal:
 # Switching between them requires only changing this block.
 # ============================================================
 frontier:
-  enabled:  true                  # master switch
+  enabled: false                  # master switch; keep disabled by default
   provider: "local"               # "local" | "openrouter" | "vertexai" | "openai"
 
   # When provider == "local": uses models.text_llm (same vLLM instance)
@@ -298,8 +308,8 @@ stage9:
     patient_summary: 2000
     family_history: 1500
     candidate_top3: 2500
-    candidate_4_to_7: 2000
-    candidate_8_plus: 1500
+    candidate_4_to_7: 1400
+    candidate_8_plus: 1000
     differential_synthesis: 1500
     next_steps: 2000
 
@@ -319,11 +329,24 @@ output:
 next_steps:
   enabled: true
 
+  # Produced once by scripts/extract_next_step_silver_labels.py.
+  # This lightweight registry stores canonical actions and responsible departments
+  # for RareGraph sentences; patient inference never calls an LLM for Stage 10.
+  normalized_actions_path: "data/knowledge_graph/raregraph_next_steps_normalized.json"
+
   # Use disease groups represented within the global Top-10 final ranking.
   disease_top_k: 10
 
-  # Return the ten actions supported by the most distinct disease groups.
+  # Only subtype candidates within the global subtype Top-30 may contribute
+  # subtype-specific RareGraph actions. The selected group node remains eligible.
+  subtype_rank_cutoff: 30
+
+  # Output A: ten reciprocal-group-rank-weighted investigations.
   action_top_k: 10
+
+  # Output B: responsible specialties ranked from Output A. A literal referral
+  # is labeled only when the underlying RareGraph action explicitly says so.
+  department_top_k: 5
 
   # RareGraph fields included in the production recommendation set.
   action_fields:
@@ -332,4 +355,4 @@ next_steps:
 
   # Exact lexical normalization runs first. BioLORD then merges semantically
   # equivalent action labels at or above this cosine-similarity threshold.
-  cluster_similarity_threshold: 0.90
+  cluster_similarity_threshold: 0.82

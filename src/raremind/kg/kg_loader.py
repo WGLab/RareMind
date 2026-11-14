@@ -55,13 +55,22 @@ def load_kg(kg_path: str) -> Dict[str, Dict[str, Any]]:
 
 
 def load_hierarchy(hierarchy_path: str) -> Dict[str, Any]:
-    """Load the group → subtype hierarchy file.
+    """Load the disease → one-or-more group-memberships file.
 
-    Expected format (flexible):
+    Current format (``group_ids`` and ``group_names`` are positionally
+    aligned):
       {
-        "MONDO:groupA": {"name": "...", "children": ["MONDO:sub1", "MONDO:sub2", ...]},
+        "MONDO:subtype": {
+          "name": "Subtype name",
+          "group_ids": ["MONDO:groupA", "MONDO:groupB"],
+          "group_names": ["Group A", "Group B"],
+          "reason": "collapsed_to_ancestor"
+        },
         ...
       }
+
+    Validation and legacy singular-record compatibility are handled by
+    :mod:`raremind.kg.grouping` when memberships are applied.
     """
     path = Path(hierarchy_path)
     if not path.exists():

@@ -1,17 +1,50 @@
-TASK: Write a prioritized numbered list of at most 6 next steps. Explain each supported action sufficiently without a fixed word limit; avoid repetition.
+TASK: Write the clinician-facing "Recommended Next Steps" section of a clinical
+reasoning report. The result must read like a thoughtful clinician wrote it for
+another clinician. Use clear prose, clinical judgment, and patient-specific
+rationale. Do not reproduce a data table, JSON, scores, aggregation weights, or
+pipeline terminology.
 --- PATIENT SUMMARY ---
 ${patient_summary}
 --- FAMILY HISTORY SUMMARY ---
 ${family_summary}
 --- TOP 5 CANDIDATES: KG CLINICAL MANAGEMENT AND MISSING FINDINGS ---
 ${management}
+--- NORMALIZED AND RANK-WEIGHTED RECOMMENDATIONS ---
+${structured_next_steps}
 --- PRIOR TESTING (DO NOT RECOMMEND COMPLETED TESTS AGAIN) ---
 ${testing}
 --- STRUCTURED FAMILY HISTORY ---
 ${family_history}
-Contextualize supplied KG actions, not an invented workup. For each item name
-the specific test/examination/referral/cascade action, what it would establish,
-which competing diagnoses it addresses, and whether it concerns relatives.
+Use the normalized recommendations as the priority scaffold and the KG material
+as supporting context. Begin with a short paragraph explaining the immediate
+diagnostic strategy. Then use two natural subsections when applicable:
+
+Recommended investigations
+Describe the highest-value tests or evaluations in priority order. For each,
+state in flowing clinical prose what question it answers and explicitly name the
+leading diseases or disease groups it would help confirm, exclude, or
+distinguish. Combine closely related actions instead of repeating them.
+
+Clinical services and referrals
+Identify the small number of specialties best positioned to coordinate or
+perform the prioritized workup and explain why. A responsible specialty does
+not automatically mean that a new referral is required. Call it a referral or
+consultation only when the supplied action explicitly recommends one; otherwise
+describe the specialty as the service responsible for the investigation.
+When one source recommendation contains multiple explicit consultations, retain
+each consultation and its corresponding specialty. Do not collapse different
+services into a single primary department.
+
+Every action must name the leading diseases or disease groups it helps confirm,
+exclude, distinguish, or monitor. Do not use vague wording such as "the
+differential" when the supplied candidate names are available.
+
+Use concise paragraphs or a short numbered clinical plan, whichever reads more
+naturally for this patient. Do not force every item into the same sentence
+template. Prefer actions supported across multiple leading disease groups over
+actions unique to one low-ranked subtype.
+
 Do not repeat a completed test; distinguish pending results from an unperformed
 test. If no supported actions are supplied, explicitly state that limitation.
-This is Stage 9 clinical synthesis, not the separate Stage 10 action-frequency table.
+The final answer must contain only the human-readable report section. Do not
+mention RareGraph, Stage 9, Stage 10, normalization, ranks, or source tables.
