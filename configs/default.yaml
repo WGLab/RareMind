@@ -181,7 +181,7 @@ clinical_gate:
 # Switching between them requires only changing this block.
 # ============================================================
 frontier:
-  enabled: false                  # master switch; keep disabled by default
+  enabled: true                  # master switch; keep disabled by default
   provider: "local"               # "local" | "openrouter" | "vertexai" | "openai"
 
   # When provider == "local": uses models.text_llm (same vLLM instance)

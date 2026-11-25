@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -10,12 +11,20 @@ from typing import Any
 def _safe(value: Any) -> str:
     text = str(value or "")
     replacements = {
-        "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-",
+        "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
+        "\u2014": "-", "\u2212": "-",
         "\u2192": "->", "\u2713": "+", "\u2717": "x", "\u26a0": "Warning:",
     }
     for source, target in replacements.items():
         text = text.replace(source, target)
     return text
+
+
+def _pdf_identity(value: Any) -> str:
+    """Normalize identifiers across ReportLab rendering and PDF extraction."""
+    text = unicodedata.normalize("NFKC", _safe(value))
+    # PDF extraction may insert whitespace when a long identifier wraps.
+    return re.sub(r"\s+", "", text)
 
 
 def _inline_markup(value: Any) -> str:
@@ -274,7 +283,7 @@ def render_stage9_pdf(
         if not reader.pages:
             raise RuntimeError(f"Stage 9 PDF has no pages: {output}")
         text = "\n".join((page.extract_text() or "") for page in reader.pages[:2])
-        if str(case_id) not in text:
+        if _pdf_identity(case_id) not in _pdf_identity(text):
             raise RuntimeError(f"Stage 9 PDF validation could not find case ID {case_id}")
     except ImportError:
         pass
