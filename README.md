@@ -157,14 +157,9 @@ The filename stem is the case identifier shared across modalities:
 ```text
 inputs/
 └── demo/
-    ├── text/
-    │   └── CASE_001.txt
-    ├── free_hpo/
-    │   └── CASE_001.txt          # optional HPO IDs or terms
-    ├── image/
-    │   └── CASE_001.png          # optional
-    └── vcf/
-        └── CASE_001.vcf          # optional
+    └── free_hpo/
+        ├── case001.txt            # cerebrocostomandibular syndrome
+        └── case002.txt            # fragile X syndrome
 ```
 
 Clinical text is the usual starting point. Never send protected health information to an external provider unless explicitly approved under the applicable governance process; the default text and vision providers are local.
@@ -181,7 +176,7 @@ python scripts/run_pipeline.py \
   --input_dir inputs \
   --dataset demo \
   --output_dir outputs \
-  --case_id CASE_001 \
+  --case_id case001 \
   --workflow all
 ```
 
@@ -280,7 +275,7 @@ Quick final-rank evaluation:
 ```bash
 bash evaluation/run_disease_ranking_evaluation.sh \
   --results-dir outputs/demo \
-  --ground-truth /path/to/ground_truth.tsv \
+  --ground-truth evaluation/ground_truth_template.tsv \
   --hierarchy data/mondo/hierarchy.json \
   --kg data/knowledge_graph/RareGraph.json \
   --ranking final \

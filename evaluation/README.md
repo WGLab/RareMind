@@ -24,9 +24,9 @@ Copy `ground_truth_template.tsv` and replace the example rows. Use one row per
 RareMind output folder:
 
 ```text
-case_id    mondo_id                         diagnosis
-CASE_001   MONDO:0018923                    22q11.2 deletion syndrome
-CASE_002   MONDO:0000001|MONDO:0000002      two accepted diagnoses
+case_id   mondo_id       diagnosis
+case001   MONDO:0007301  cerebrocostomandibular syndrome
+case002   MONDO:0010383  fragile X syndrome
 ```
 
 - `case_id` must exactly equal the output folder name.
@@ -41,8 +41,8 @@ The evaluator also accepts the existing JSON form:
 
 ```json
 {
-  "CASE_001": {"mondo_id": ["MONDO:0018923"]},
-  "CASE_002": {"mondo_id": ["MONDO:0000001", "MONDO:0000002"]}
+  "case001": {"mondo_id": ["MONDO:0007301"]},
+  "case002": {"mondo_id": ["MONDO:0010383"]}
 }
 ```
 
@@ -62,8 +62,25 @@ has no hierarchy entry, the ID itself is used. The policy then adds:
 
 Explicit deletion/duplication, gain/loss, deficiency/excess,
 dominant/recessive, syndromic/nonsyndromic, and locus conflicts are rejected.
-The ranking is never changed, and the original hierarchy-aligned targets remain
-included. There is no matching-mode command-line argument.
+Labels containing these identity-sensitive qualifiers are kept at their exact
+MONDO ID rather than collapsed into a potentially lossy hierarchy group. The
+ranking is never changed. There is no matching-mode command-line argument.
+
+### Matching examples
+
+| Ground truth | Ranked candidate | Result | Reason |
+|---|---|---|---|
+| `infantile liver failure` (`MONDO:0000023`) | `liver failure` (`MONDO:0100192`) | Match | The hierarchy maps the truth disease to that group. |
+| A disease name | A different MONDO ID carrying the same authoritative RareGraph synonym | Match | RareGraph identifies the labels as the same disease concept. |
+| `autosomal dominant cerebellar ataxia` | `autosomal dominant cerebellar ataxia type I` | Match | The candidate is more specific and retains every meaningful truth-label token. |
+| `autosomal dominant cerebellar ataxia type I` | `autosomal dominant cerebellar ataxia` | No match | Directional matching does not replace a specific truth label with a broader candidate. |
+| `22q11.2 deletion syndrome` | `22q11.2 duplication syndrome` | No match | Deletion and duplication conflict. |
+| `autosomal dominant cerebellar ataxia` | `autosomal recessive cerebellar ataxia` | No match | Dominant and recessive inheritance conflict. |
+| `syndromic intellectual disability` | `nonsyndromic intellectual disability` | No match | Syndromic and nonsyndromic labels conflict. |
+| `22q11.2 deletion syndrome` | `15q11.2 deletion syndrome` | No match | The explicit loci conflict. |
+
+When several compatible targets appear in a ranking, the evaluator reports the
+best (lowest) rank and records the winning rule in `match_method`.
 
 ## Run locally
 
@@ -71,25 +88,25 @@ Final rank:
 
 ```bash
 bash evaluation/run_disease_ranking_evaluation.sh \
-  --results-dir /path/to/outputs_qwen8b/DATASET \
-  --ground-truth /path/to/ground_truth.tsv \
+  --results-dir outputs/demo \
+  --ground-truth evaluation/ground_truth_template.tsv \
   --hierarchy data/mondo/hierarchy.json \
   --kg data/knowledge_graph/RareGraph.json \
   --ranking final \
   --top-k 1,3,5,10,30 \
-  --output-dir evaluation_results/DATASET/final
+  --output-dir evaluation_results/demo/final
 ```
 
 Original rank:
 
 ```bash
 bash evaluation/run_disease_ranking_evaluation.sh \
-  --results-dir /path/to/outputs_qwen8b/DATASET \
-  --ground-truth /path/to/ground_truth.tsv \
+  --results-dir outputs/demo \
+  --ground-truth evaluation/ground_truth_template.tsv \
   --hierarchy data/mondo/hierarchy.json \
   --kg data/knowledge_graph/RareGraph.json \
   --ranking original \
-  --output-dir evaluation_results/DATASET/original
+  --output-dir evaluation_results/demo/original
 ```
 
 ## Submit with SLURM
@@ -101,12 +118,12 @@ mkdir -p logs
 sbatch --job-name=raremind-eval --cpus-per-task=2 --mem=16G \
   --time=04:00:00 --output=logs/raremind-eval-%j.out \
   --wrap="bash evaluation/run_disease_ranking_evaluation.sh \
-    --results-dir /path/to/outputs_qwen8b/DATASET \
-    --ground-truth /path/to/ground_truth.tsv \
+    --results-dir outputs/demo \
+    --ground-truth evaluation/ground_truth_template.tsv \
     --hierarchy data/mondo/hierarchy.json \
     --kg data/knowledge_graph/RareGraph.json \
     --ranking final \
-    --output-dir evaluation_results/DATASET/final"
+    --output-dir evaluation_results/demo/final"
 ```
 
 ## Outputs
