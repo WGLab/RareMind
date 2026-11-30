@@ -1,0 +1,78 @@
+PATIENT INFORMATION
+Name: [REDACTED]
+MRN: [REDACTED]
+DOB: [REDACTED]
+Age: 13 years 6 months
+Sex: Male
+Date of Encounter: [REDACTED]
+Encounter Type: Outpatient pediatric genetics consultation
+Referring Provider: Developmental-Behavioral Pediatrics
+
+CHIEF COMPLAINT
+13-year-old male referred for genetic evaluation of intellectual disability, language delay, autism spectrum disorder features, anxiety, and mild dysmorphic findings.
+
+HISTORY OF PRESENT ILLNESS
+The patient is a 13-year-old male with global developmental delay first recognized in early childhood. He sat independently around 11 months, walked independently around 20 months, and used first single words around 30 months. He received early intervention services and continues to receive speech therapy, occupational therapy, and special education support.
+
+He currently attends a self-contained classroom for most academic subjects. Recent psychoeducational testing showed intellectual functioning in the mild to moderate impairment range, with relative weakness in expressive language, working memory, reading comprehension, and adaptive functioning. He communicates in short sentences but has difficulty with reciprocal conversation, abstract language, and multi-step instructions.
+
+He has a developmental-behavioral diagnosis of autism spectrum disorder. Parents describe reduced eye contact, anxiety in unfamiliar settings, sensory sensitivity to loud noises, repetitive hand movements when excited, and difficulty with transitions. These symptoms have been stable over time. There has been no developmental regression.
+
+Behavioral concerns include impulsivity, short attention span, and occasional self-injurious behavior such as biting his hand when overwhelmed. He has not had confirmed seizures. Sleep is restless, and he wakes several times per night. He has chronic constipation treated intermittently with polyethylene glycol.
+
+Parents report that his physical appearance has become somewhat more distinctive with age. They note that his face appears longer and narrower than when he was younger, and that his ears seem somewhat large compared with other family members. He has flexible fingers and flat feet. There are no known cardiac concerns, no history of recurrent dislocations, and no prior targeted molecular testing beyond chromosomal microarray.
+
+Prior evaluation included normal hearing testing, normal chromosomal microarray, and nondiagnostic basic metabolic screening. Brain MRI performed at age 7 for developmental delay was read as normal.
+
+REVIEW OF SYSTEMS
+General: No unexplained weight loss or recurrent fever. Growth has tracked between the 25th and 50th percentiles.
+HEENT: Mild myopia corrected with glasses. No hearing loss. Parents report mildly long facial appearance and somewhat prominent ears.
+Cardiovascular: No known murmur, syncope, or exercise intolerance.
+Respiratory: No chronic cough or recurrent pneumonia.
+GI: Chronic constipation. No chronic vomiting.
+Musculoskeletal: Flexible fingers and flat feet. No recurrent dislocations.
+Neurologic: Intellectual disability, language delay, attention difficulty. No seizures or regression.
+Psychiatric/Behavioral: Anxiety, sensory sensitivity, repetitive hand movements, difficulty with transitions.
+
+BIRTH AND DEVELOPMENTAL HISTORY
+He was born at term after an uncomplicated pregnancy. Birth weight was appropriate for gestational age. There were no neonatal complications. Developmental delays were noted in both motor and language domains during early childhood. He has required ongoing speech, occupational, educational, and behavioral supports.
+
+DEMOGRAPHICS
+The patient is male. The family reports Northern European ancestry on the maternal side and mixed European ancestry on the paternal side. There is no known consanguinity.
+
+FAMILY HISTORY
+A three-generation pedigree was reviewed with the mother.
+
+The patient's mother is 42 years old. She completed high school but reports that she required extra academic support, especially in mathematics and reading. She has a history of anxiety but lives independently and is employed. She has not had genetic testing available for review.
+
+The patient's maternal uncle has a diagnosis of Fragile X syndrome by family report. He has lifelong intellectual disability, limited independent living skills, social anxiety, repetitive hand movements, and prominent ears. He lives in a supervised residential setting. The family is trying to obtain his genetic testing report.
+
+The maternal grandmother had premature ovarian insufficiency diagnosed in her late 30s. In the last several years, she has developed progressive hand tremor and mild imbalance. She has not had molecular testing available for review. The maternal grandfather reportedly had lifelong learning difficulties and left school early but was never formally evaluated.
+
+The paternal family history is negative for developmental delay, intellectual disability, autism spectrum disorder, seizures, known genetic disease, premature ovarian insufficiency, tremor, or ataxia.
+
+The patient has one younger sister who is developmentally typical.
+
+EXAM
+Vital signs: Within normal limits.
+General: Alert and cooperative but anxious. Limited spontaneous conversation. Avoids prolonged eye contact.
+HEENT: Mildly long and narrow facial appearance. Ears are prominent but not markedly dysplastic. Palate is mildly high. No clefting.
+Cardiovascular: Regular rate and rhythm. No murmur appreciated.
+Respiratory: Clear to auscultation bilaterally.
+Abdomen: Soft and non-distended.
+Musculoskeletal: Mild hyperextensibility of fingers. Mild pes planus bilaterally. No contractures or scoliosis.
+Genitourinary: Pubertal development appears appropriate for age. Testicular volume was not formally measured during this visit.
+Neurologic: Normal strength and tone. Reflexes symmetric. No focal neurologic deficit.
+Skin: No neurocutaneous lesions.
+
+ASSESSMENT
+13-year-old male with intellectual disability, language delay, autism spectrum disorder features, anxiety, chronic constipation, and mild syndromic features including mildly long facial appearance, prominent ears, high palate, flexible fingers, and pes planus. The proband phenotype supports a genetic neurodevelopmental disorder but is not specific and overlaps with multiple causes of intellectual disability and autism. The maternal family history is clinically important because it includes an affected maternal uncle with a known diagnosis by report, maternal-line learning difficulties, premature ovarian insufficiency in the maternal grandmother, and later-onset tremor and imbalance in the same branch of the family. This history supports targeted testing guided by the familial diagnosis while broader testing remains appropriate if targeted testing is negative or the family report cannot be confirmed.
+
+PLAN
+
+1. Request outside genetic testing records for the maternal uncle.
+2. Send targeted testing guided by the reported familial diagnosis and maternal-line inheritance pattern.
+3. If targeted testing is negative or the familial report cannot be confirmed, proceed with broader neurodevelopmental disorder testing.
+4. Recommend genetic counseling for the patient's mother regarding inheritance, recurrence risk, and implications for maternal relatives.
+5. Continue speech therapy, occupational therapy, special education services, and behavioral supports.
+6. Follow up in genetics clinic when results are available.

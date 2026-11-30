@@ -4,10 +4,10 @@
 
 RareMind is a locally deployable, multi-agent clinical reasoning pipeline grounded in **RareGraph**, the structured rare-disease knowledge graph developed for this project. It converts clinical notes, phenotype terms, images, and genomic evidence into:
 
-- 🧬 **Ranked rare-disease differential**
-- 🩺 **Clinician-readable explanations for the leading diagnoses**
-- 🧪 **Prioritized next tests and clinical evaluations**
-- 🏥 **Recommended specialties and referral services for those actions**
+- a ranked rare-disease differential;
+- clinician-readable explanations for the leading diagnoses;
+- prioritized next tests and evaluations; and
+- the specialties or referral services responsible for those actions.
 
 > **Pipeline:** RareMind  
 > **Knowledge graph:** RareGraph  
@@ -54,16 +54,93 @@ Detailed stage logic, resume behavior, sharding, and the complete artifact list 
 
 ## 📦 Installation
 
-RareMind is tested on **Linux with Python 3.11 and an NVIDIA GPU**. Local model inference uses PyTorch and vLLM; their builds must be compatible with the cluster's CUDA driver.
+RareMind is tested on **Linux with Python 3.11 and an NVIDIA GPU**. Local model inference uses PyTorch and vLLM; their binary builds must match each other and must be supported by the GPU-node NVIDIA driver. A prebuilt vLLM wheel does **not** require a local CUDA toolkit or `nvcc`.
+
+Clone the repository and run all remaining commands from its root:
 
 ```bash
+git clone https://github.com/WGLab/RareMind.git
+cd RareMind
+
 conda create -n raremind python=3.11 -y
 conda activate raremind
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+python -m pip install --upgrade pip uv
+
+# Install the tested CUDA 12.9 stack explicitly. This is safe to run on a
+# GPU-less login node; the NVIDIA driver is needed later, when inference runs.
+uv pip install -r requirements.txt \
+  "vllm==0.32.0" \
+  --extra-index-url https://wheels.vllm.ai/0.32.0/cu129 \
+  --torch-backend=cu129
 ```
 
-The single requirements file covers the pipeline, data processing, Jupyter notebooks, publication figures, Parquet I/O, and reviewer-document generation.
+The requirements file covers the local inference stack, pipeline, data processing, Jupyter notebooks, publication figures, Parquet I/O, and reviewer-document generation. The explicit vLLM version and `cu129` backend prevent a GPU-less login node from silently selecting CPU-only PyTorch. A newer driver is backward-compatible with this stack: for example, an `nvidia-smi` result showing CUDA 13.2 can run binaries built for CUDA 12.9.
+
+On a cluster, determine the driver supported by the **GPU compute nodes**, not the login node. Use your site's interactive GPU command or submit a short scheduler job that runs:
+
+```bash
+nvidia-smi
+```
+
+The `CUDA Version` shown by `nvidia-smi` is the newest CUDA runtime supported by the driver; installed applications may use an older compatible CUDA runtime. Do not use `--torch-backend=auto` from a login node where the NVIDIA driver is not visible, because it can install `torch+cpu`.
+
+Verify the installed binaries on the login node without initializing a model:
+
+```bash
+python - <<'PY'
+import torch
+import vllm
+
+print("torch:", torch.__version__)
+print("torch CUDA build:", torch.version.cuda)
+print("vLLM:", vllm.__version__)
+
+assert torch.version.cuda == "12.9", "Expected the cu129 PyTorch build"
+assert "+cpu" not in torch.__version__, "CPU-only PyTorch was installed"
+PY
+```
+
+It is normal for `torch.cuda.is_available()` to be `False` on a GPU-less login node. It must become `True` inside the GPU job.
+
+### If vLLM tries to build from source
+
+If installation downloads `vllm-<version>.tar.gz` and then reports `AssertionError: CUDA_HOME is not set`, pip did not find a compatible prebuilt wheel. The missing `nvcc` is a consequence of that source-build fallback, not normally a RareMind prerequisite.
+
+Check the platform and driver:
+
+```bash
+uname -m
+ldd --version | head -n 1
+nvidia-smi
+python -m pip debug --verbose | sed -n '/Compatible tags/,+10p'
+```
+
+Recent official NVIDIA vLLM wheels require Linux on `x86_64` or `aarch64`, Python 3.11+, a supported NVIDIA GPU, and a sufficiently recent glibc. For example, the vLLM 0.20.2 wheel is tagged `manylinux_2_35`; on a host with glibc older than 2.35, an installer rejects that wheel and falls back to the source archive. Do not fix this by setting `CUDA_HOME` to a nonexistent directory.
+
+Use one of these approaches instead:
+
+1. Prefer the explicitly pinned `vllm==0.32.0`/`cu129` command above. Do not use backend auto-detection on a GPU-less login node.
+2. On an older cluster OS, use a current vLLM Apptainer/Singularity or Docker image, or a newer compute node whose glibc satisfies the wheel tag.
+3. Build from source only when the cluster provides a complete CUDA toolkit and compiler toolchain. In that case, load the cluster's CUDA module, verify `nvcc --version`, and set `CUDA_HOME` to the real toolkit directory before following vLLM's source-build instructions.
+
+To make pip report an incompatible wheel immediately instead of silently starting a source build, use:
+
+```bash
+python -m pip install --only-binary=:all: vllm
+```
+
+If a previous installation selected CPU PyTorch or a mismatched CUDA 13 vLLM wheel and failed with `ImportError: libcudart.so.13: cannot open shared object file`, replace that stack:
+
+```bash
+uv pip uninstall vllm torch torchvision torchaudio
+
+uv pip install -r requirements.txt \
+  "vllm==0.32.0" \
+  --extra-index-url https://wheels.vllm.ai/0.32.0/cu129 \
+  --torch-backend=cu129
+```
+
+Do not run `vllm download-kernels` or instantiate `LLM` on a GPU-less login node: vLLM may report `Failed to infer device type`. Run kernel download and the final CUDA check inside the GPU job if needed.
 
 Only the local PHI-deidentification workflow needs one additional model download:
 
@@ -99,22 +176,38 @@ This downloads `data/hpo/hp.obo`.
 
 ### Request from the authors
 
-Place these files at the paths configured in `configs/default.yaml`:
+The RareGraph and MONDO resources are distributed through a gated Hugging Face dataset. Request access from the authors using the dataset link they provide. Access is granted per Hugging Face account; after approval, authenticate with that same account:
+
+```bash
+hf auth login
+```
+
+From the RareMind repository root, set the approved dataset ID and download the five files. `--local-dir .` preserves their repository-relative paths, so no manual moving or renaming is needed:
+
+```bash
+RESOURCE_REPO="quannguyenminh103/RareGraph"
+
+hf download "$RESOURCE_REPO" \
+  data/knowledge_graph/RareGraph.json \
+  data/knowledge_graph/raregraph_next_steps_normalized.json \
+  data/mondo/hierarchy.json \
+  data/mondo/omim_conversion.json \
+  data/mondo/orphanet_conversion.json \
+  --repo-type dataset \
+  --local-dir .
+```
+
+The command creates the paths configured in `configs/default.yaml`:
 
 ```text
 data/knowledge_graph/RareGraph.json                    # RareGraph
 data/mondo/hierarchy.json                              # subtype → group mappings
 data/mondo/omim_conversion.json                        # OMIM → MONDO
 data/mondo/orphanet_conversion.json                    # Orphanet → MONDO
-```
-
-Recommended for the most consistent Stage 10 action names and departments:
-
-```text
 data/knowledge_graph/raregraph_next_steps_normalized.json
 ```
 
-If that registry is unavailable, Stage 10 uses a labeled lexical fallback. `complete_structured_mondo_kg.json` is optional/legacy and is not consumed by the current Stage 1–10 workflow.
+The normalized next-steps registry provides the most consistent Stage 10 action names and departments. If it is unavailable, Stage 10 uses a labeled lexical fallback. `complete_structured_mondo_kg.json` is optional/legacy and is not consumed by the current Stage 1–10 workflow.
 
 Build the local BioLORD normalization caches after placing the resources:
 
@@ -278,6 +371,7 @@ src/raremind/                  main RareMind implementation
 configs/                       runtime configuration and prompts
 scripts/                       pipeline, setup, and SLURM entry points
 evaluation/                    disease-ranking evaluation
+clinical_impact_analyses/      retrospective clinical-impact analyses
 docs/                          detailed project and pipeline references
 ```
 
@@ -294,8 +388,3 @@ RareMind is a research decision-support system. Its rankings and suggested actio
 ## 📚 Publication and citation
 
 The full RareMind and RareGraph manuscripts are in preparation. Until they become available, please cite our [related publication](https://dl.acm.org/doi/abs/10.1007/978-3-032-30813-9_82).
-
-## 📬 Contact
-
-- **Quan Minh Nguyen** — [qmn103@engineering.upenn.edu](mailto:qmn103@engineering.upenn.edu)
-- **Dr. Kai Wang** — [wangk@chop.edu](mailto:wangk@chop.edu)

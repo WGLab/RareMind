@@ -2,8 +2,10 @@
 #
 # The local inference stack is intended for Linux with an NVIDIA GPU.  PyTorch
 # and vLLM must be compatible with the CUDA driver installed on the target
-# system.  If your cluster provides those packages as modules, install the
-# remaining entries into the same Python 3.11 environment.
+# system. Use the README's explicit vLLM/CUDA command; backend auto-detection
+# can select CPU-only PyTorch when installation runs on a GPU-less login node.
+# A prebuilt vLLM wheel does not require nvcc; a vllm source archive indicates
+# that no wheel matched the Python/platform/glibc combination.
 
 numpy>=1.26
 pandas>=2.1

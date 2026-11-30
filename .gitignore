@@ -60,5 +60,6 @@ Others/
 notebooks/RareGraph_Demo2.ipynb
 
 # inputs folder
-inputs/**
-inputs/**/*
+inputs/*
+!inputs/demo/
+!inputs/demo/**
