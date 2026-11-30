@@ -223,6 +223,8 @@ sbatch \
 
 Without a SLURM array, one job processes the complete dataset. For five deterministic shards, add `--array=1-5` to `sbatch` and `--n_shards 5` to `run_agents.sh`.
 
+**First run with a new model:** submit only one shard initially. Wait until its log completes model/JIT initialization and begins processing `Cases` before submitting the remaining shards concurrently.
+
 ### Workflow endpoints
 
 | Command option | Runs through |
