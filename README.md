@@ -54,9 +54,7 @@ Detailed stage logic, resume behavior, sharding, and the complete artifact list 
 
 ## 📦 Installation
 
-RareMind is tested on **Linux with Python 3.11 and an NVIDIA GPU**. Local model inference uses PyTorch and vLLM; their binary builds must match each other and must be supported by the GPU-node NVIDIA driver. A prebuilt vLLM wheel does **not** require a local CUDA toolkit or `nvcc`.
-
-Clone the repository and run all remaining commands from its root:
+RareMind is tested on **Linux with Python 3.11 and an NVIDIA GPU**.
 
 ```bash
 git clone https://github.com/WGLab/RareMind.git
@@ -66,81 +64,24 @@ conda create -n raremind python=3.11 -y
 conda activate raremind
 python -m pip install --upgrade pip uv
 
-# Install the tested CUDA 12.9 stack explicitly. This is safe to run on a
-# GPU-less login node; the NVIDIA driver is needed later, when inference runs.
 uv pip install -r requirements.txt \
   "vllm==0.32.0" \
   --extra-index-url https://wheels.vllm.ai/0.32.0/cu129 \
   --torch-backend=cu129
 ```
 
-The requirements file covers the local inference stack, pipeline, data processing, Jupyter notebooks, publication figures, Parquet I/O, and reviewer-document generation. The explicit vLLM version and `cu129` backend prevent a GPU-less login node from silently selecting CPU-only PyTorch. A newer driver is backward-compatible with this stack: for example, an `nvidia-smi` result showing CUDA 13.2 can run binaries built for CUDA 12.9.
-
-On a cluster, determine the driver supported by the **GPU compute nodes**, not the login node. Use your site's interactive GPU command or submit a short scheduler job that runs:
-
-```bash
-nvidia-smi
-```
-
-The `CUDA Version` shown by `nvidia-smi` is the newest CUDA runtime supported by the driver; installed applications may use an older compatible CUDA runtime. Do not use `--torch-backend=auto` from a login node where the NVIDIA driver is not visible, because it can install `torch+cpu`.
-
-Verify the installed binaries on the login node without initializing a model:
+After installation, verify:
 
 ```bash
 python - <<'PY'
 import torch
 import vllm
-
-print("torch:", torch.__version__)
-print("torch CUDA build:", torch.version.cuda)
+print("torch:", torch.__version__, "CUDA build:", torch.version.cuda)
 print("vLLM:", vllm.__version__)
-
-assert torch.version.cuda == "12.9", "Expected the cu129 PyTorch build"
-assert "+cpu" not in torch.__version__, "CPU-only PyTorch was installed"
 PY
 ```
 
-It is normal for `torch.cuda.is_available()` to be `False` on a GPU-less login node. It must become `True` inside the GPU job.
-
-### If vLLM tries to build from source
-
-If installation downloads `vllm-<version>.tar.gz` and then reports `AssertionError: CUDA_HOME is not set`, pip did not find a compatible prebuilt wheel. The missing `nvcc` is a consequence of that source-build fallback, not normally a RareMind prerequisite.
-
-Check the platform and driver:
-
-```bash
-uname -m
-ldd --version | head -n 1
-nvidia-smi
-python -m pip debug --verbose | sed -n '/Compatible tags/,+10p'
-```
-
-Recent official NVIDIA vLLM wheels require Linux on `x86_64` or `aarch64`, Python 3.11+, a supported NVIDIA GPU, and a sufficiently recent glibc. For example, the vLLM 0.20.2 wheel is tagged `manylinux_2_35`; on a host with glibc older than 2.35, an installer rejects that wheel and falls back to the source archive. Do not fix this by setting `CUDA_HOME` to a nonexistent directory.
-
-Use one of these approaches instead:
-
-1. Prefer the explicitly pinned `vllm==0.32.0`/`cu129` command above. Do not use backend auto-detection on a GPU-less login node.
-2. On an older cluster OS, use a current vLLM Apptainer/Singularity or Docker image, or a newer compute node whose glibc satisfies the wheel tag.
-3. Build from source only when the cluster provides a complete CUDA toolkit and compiler toolchain. In that case, load the cluster's CUDA module, verify `nvcc --version`, and set `CUDA_HOME` to the real toolkit directory before following vLLM's source-build instructions.
-
-To make pip report an incompatible wheel immediately instead of silently starting a source build, use:
-
-```bash
-python -m pip install --only-binary=:all: vllm
-```
-
-If a previous installation selected CPU PyTorch or a mismatched CUDA 13 vLLM wheel and failed with `ImportError: libcudart.so.13: cannot open shared object file`, replace that stack:
-
-```bash
-uv pip uninstall vllm torch torchvision torchaudio
-
-uv pip install -r requirements.txt \
-  "vllm==0.32.0" \
-  --extra-index-url https://wheels.vllm.ai/0.32.0/cu129 \
-  --torch-backend=cu129
-```
-
-Do not run `vllm download-kernels` or instantiate `LLM` on a GPU-less login node: vLLM may report `Failed to infer device type`. Run kernel download and the final CUDA check inside the GPU job if needed.
+If installation fails with `ImportError: libcudart.so.13: cannot open shared object file`, see [GitHub Issue #1](https://github.com/WGLab/RareMind/issues/1).
 
 Only the local PHI-deidentification workflow needs one additional model download:
 
@@ -176,13 +117,11 @@ This downloads `data/hpo/hp.obo`.
 
 ### Request from the authors
 
-The RareGraph and MONDO resources are distributed through a gated Hugging Face dataset. Request access from the authors using the dataset link they provide. Access is granted per Hugging Face account; after approval, authenticate with that same account:
+Request access to the gated [RareGraph dataset](https://huggingface.co/datasets/quannguyenminh103/RareGraph). After approval, run from the repository root:
 
 ```bash
 hf auth login
 ```
-
-From the RareMind repository root, set the approved dataset ID and download the five files. `--local-dir .` preserves their repository-relative paths, so no manual moving or renaming is needed:
 
 ```bash
 RESOURCE_REPO="quannguyenminh103/RareGraph"
@@ -197,19 +136,7 @@ hf download "$RESOURCE_REPO" \
   --local-dir .
 ```
 
-The command creates the paths configured in `configs/default.yaml`:
-
-```text
-data/knowledge_graph/RareGraph.json                    # RareGraph
-data/mondo/hierarchy.json                              # subtype → group mappings
-data/mondo/omim_conversion.json                        # OMIM → MONDO
-data/mondo/orphanet_conversion.json                    # Orphanet → MONDO
-data/knowledge_graph/raregraph_next_steps_normalized.json
-```
-
-The normalized next-steps registry provides the most consistent Stage 10 action names and departments. If it is unavailable, Stage 10 uses a labeled lexical fallback. `complete_structured_mondo_kg.json` is optional/legacy and is not consumed by the current Stage 1–10 workflow.
-
-Build the local BioLORD normalization caches after placing the resources:
+Build the BioLORD normalization caches:
 
 ```bash
 python scripts/01_build_indexes.py --config configs/default.yaml
