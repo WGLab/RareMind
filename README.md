@@ -68,6 +68,8 @@ uv pip install -r requirements.txt \
   "vllm==0.32.0" \
   --extra-index-url https://wheels.vllm.ai/0.32.0/cu129 \
   --torch-backend=cu129
+
+flashinfer download-kernels
 ```
 
 After installation, verify:
@@ -82,6 +84,8 @@ PY
 ```
 
 If installation fails with `ImportError: libcudart.so.13: cannot open shared object file`, see [GitHub Issue #1](https://github.com/WGLab/RareMind/issues/1).
+
+If inference fails with `RuntimeError: Could not find nvcc and default cuda_home='/usr/local/cuda' doesn't exist`, see [GitHub Issue #2](https://github.com/WGLab/RareMind/issues/2).
 
 Only the local PHI-deidentification workflow needs one additional model download:
 

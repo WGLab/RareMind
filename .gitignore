@@ -29,6 +29,7 @@ RAG_results/
 testing/
 debug/
 new_figures/
+.runtime_cache/
 test/
 scripts/commands.sh
 # Python caches and build artifacts
