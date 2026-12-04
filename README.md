@@ -161,9 +161,14 @@ The filename stem is the case identifier shared across modalities:
 ```text
 inputs/
 └── demo/
-    └── free_hpo/
-        ├── case001.txt            # cerebrocostomandibular syndrome
-        └── case002.txt            # fragile X syndrome
+    ├── free_hpo/
+    │   └── case001.txt            # cerebrocostomandibular syndrome
+    ├── text/
+    │   └── case002.txt            # fragile X syndrome
+    ├── image/
+    │   └── <case_id>.png          # optional clinical image (.png or .jpg)
+    └── vcf/
+        └── <case_id>.vcf          # optional genomic variants
 ```
 
 Clinical text is the usual starting point. Never send protected health information to an external provider unless explicitly approved under the applicable governance process; the default text and vision providers are local.
